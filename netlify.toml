@@ -1,0 +1,20 @@
+[build]
+  publish = "."
+
+# 大体积静态资源长缓存（文件名稳定，配合浏览器缓存）
+[[headers]]
+  for = "/vendor/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400"
+
+[[headers]]
+  for = "/hand_landmarker.task"
+  [headers.values]
+    Cache-Control = "public, max-age=86400"
+
+# 静态托管下没有 Node 服务，用空列表文件模拟 /api/photos（本地 node server.js 仍返回扫描结果）
+[[headers]]
+  for = "/api/photos"
+  [headers.values]
+    Content-Type = "application/json; charset=utf-8"
+    Cache-Control = "no-store"
