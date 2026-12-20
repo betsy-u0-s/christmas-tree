@@ -87,6 +87,9 @@ const HYST_HOLD_MS = 140;
 const pinchSince = [0, 0];
 const pointSince = [0, 0];
 const okSince = [0, 0];
+const okStart = [0, 0];              // 本只手进入 OK 候选状态的起始时间（用于确认保持时长）
+const OK_CONFIRM_MS = 380;           // OK 必须连续保持多久才确认（防误触）
+const OK_COOLDOWN_MS = 3600;         // 两次 OK 触发文案的最小间隔
 let viewerState = { open: false, id: null, anim: null, capAnim: null, closeAnim: null };
 let viewerAutoCloseTimer = null;
 
@@ -116,6 +119,7 @@ function resetRuleState() {
   pinchSince[0] = pinchSince[1] = 0;
   pointSince[0] = pointSince[1] = 0;
   okSince[0] = okSince[1] = 0;
+  okStart[0] = okStart[1] = 0;
   okPrev = false;
   okCooldownUntil = 0;
   lastPalmAngle = null;
@@ -379,17 +383,24 @@ function classifyHand(lm, handIdx) {
   pinchStates[handIdx] = pinch;
 
   // 标准 OK 手势：拇指(4)+食指(8)捏成圈，中指(12)/无名指(16)/小指(20)三指伸直向上。
-  //   判据：圈(拇指食指近) + 中无小三指伸直 + 食指相对弯曲（凑向拇指成圈）。
-  //   带迟滞防止抖动。
-  const ringClosed = pinchRatio < 0.55;                 // 拇指食指成圈
-  const threeFingersUp = exts[1] > 0.52 && exts[2] > 0.52 && exts[3] > 0.52;
-  const okCircle = ringClosed && threeFingersUp;
+  //   判据已收紧，避免日常手型/半握的手误触：
+  //   ① 拇指食指指尖贴得够近（pinchRatio < 0.46），成清晰的圈
+  //   ② 中/无名/小指三指明显伸直（伸展度 > 0.58）
+  //   ③ 食指弯向拇指（exts[0] < 0.58），排除食指伸直只是碰巧凑近拇指的情况
+  //   ④ 候选 OK 必须连续保持 OK_CONFIRM_MS 才确认，保持阶段才用略宽的迟滞防抖
   const wasOk = okStates[handIdx];
-  const okStrict = okCircle;
-  const okLoose = pinchRatio < 0.68 && exts[1] > 0.44 && exts[2] > 0.44 && exts[3] > 0.44;
+  const ringClosed = pinchRatio < 0.46;                 // 拇指食指成圈
+  const threeFingersUp = exts[1] > 0.58 && exts[2] > 0.58 && exts[3] > 0.58;
+  const indexCurled = exts[0] < 0.58;                   // 食指弯成圈的一部分
+  const okStrict = ringClosed && threeFingersUp && indexCurled;
+  const okLoose = pinchRatio < 0.6 && exts[1] > 0.5 && exts[2] > 0.5 && exts[3] > 0.5 && exts[0] < 0.66;
   let ok = wasOk ? okLoose : okStrict;
   if (okStrict) okSince[handIdx] = tHand;
   else if (wasOk && tHand - okSince[handIdx] > HYST_HOLD_MS) ok = false;
+  if (!ok) okStart[handIdx] = 0;
+  else if (!wasOk || okStart[handIdx] === 0) okStart[handIdx] = tHand;
+  okStates[handIdx] = ok;                               // 迟滞状态记录「候选 OK」
+  ok = ok && tHand - okStart[handIdx] >= OK_CONFIRM_MS; // 对外只确认保持够久的 OK
 
   // 指向（伸食指）：食指指尖明显比其余三指伸得更远，且食指关节够直。
   //   这样即使手掌侧转/其余三指自然半弯，也能稳定识别，不再被误判为「旋掌」。
@@ -404,7 +415,6 @@ function classifyHand(lm, handIdx) {
 
   // 互斥：OK(心愿文案) 优先，抑制指向/捏合，避免一个手势同时触发多种效果。
   if (ok) { point = false; pinch = false; }
-  okStates[handIdx] = ok;
 
   const cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
   const cy = (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5;
@@ -453,13 +463,14 @@ function updateGesture(results) {
     pointSince[0] = pointSince[1] = 0;
     pinchSince[0] = pinchSince[1] = 0;
     okSince[0] = okSince[1] = 0;
+    okStart[0] = okStart[1] = 0;
     gesture.mode = "idle";
     renderDebug("未检测到手\n把手伸到摄像头前试试");
     return list;
   }
 
   const hs = list.map((lm, i) => classifyHand(lm, i));
-  for (let i = hs.length; i < 2; i++) { pinchStates[i] = false; pointStates[i] = false; okStates[i] = false; }
+  for (let i = hs.length; i < 2; i++) { pinchStates[i] = false; pointStates[i] = false; okStates[i] = false; okStart[i] = 0; }
 
   // 平滑张合度与缩放，消除识别抖动
   const rawOpenness = hs.reduce((s, h) => s + h.openness, 0) / hs.length;
@@ -476,7 +487,7 @@ function updateGesture(results) {
   const mlDriving = learnConfig.takeover && !learnConfig.previewMode;
   if (okNow && !okPrev && tOk > okCooldownUntil && !mlDriving) {
     gesture.okPulse++;
-    okCooldownUntil = tOk + 2600;
+    okCooldownUntil = tOk + OK_COOLDOWN_MS;
   }
   okPrev = okNow;
 
@@ -561,7 +572,7 @@ function updateGesture(results) {
       `${h.point ? "●指" : "○"}${h.pinch ? "捏" : ""}${h.ok ? "OK" : ""} 张${h.openness.toFixed(2)}`;
     const lines = hs.map(fmt);
     lines.push(`→ 模式 ${gesture.mode}  指${gesture.point ? "✓" : "✗"} OK${gesture.ok ? "✓" : "✗"} 旋${gesture.spin.toFixed(2)}`);
-    lines.push(`OK: 中无小三指>0.52 + 拇指食指成圈`);
+    lines.push(`OK: 圈<0.46 + 三指>0.58 + 食指弯<0.58，保持${OK_CONFIRM_MS}ms`);
     lines.push(`指: 弯>145° 伸距>1.22`);
     renderDebug(lines.join("\n"));
   }
