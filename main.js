@@ -498,11 +498,12 @@ function animate() {
   treeRoot.scale.setScalar(scaleCur);
 
   // 旋转：基础缓慢旋转 + 手掌顺逆时针控制；OK 四散时轻微加速，营造绽放感。
-  // 加速响应快、减速响应慢（惯性滑行），跟手的同时停转更顺滑。
-  const spinResponse = Math.abs(gesture.spin) > Math.abs(spinCur) ? 7.5 : 3.2;
+  // 有手时降低基础自转，让手控方向更明显；加速响应快、减速稍带惯性。
+  const spinResponse = Math.abs(gesture.spin) > Math.abs(spinCur) ? 14 : 8;
   spinCur += (gesture.spin - spinCur) * (1 - Math.exp(-dt * spinResponse));
   const spinBoost = gesture.ok ? 0.5 : 0;
-  treeRoot.rotation.y += dt * (0.06 + spreadCur * 0.12 + spinCur + spinBoost);
+  const baseSpin = gesture.handPresent ? 0.018 : 0.06;
+  treeRoot.rotation.y += dt * (baseSpin + spreadCur * 0.12 + spinCur + spinBoost);
   // 角度回绕到 [-2π, 2π]，长时间运行也不会累积浮点误差
   if (treeRoot.rotation.y > Math.PI * 2) treeRoot.rotation.y -= Math.PI * 2;
   else if (treeRoot.rotation.y < -Math.PI * 2) treeRoot.rotation.y += Math.PI * 2;
