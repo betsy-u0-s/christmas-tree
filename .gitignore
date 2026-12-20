@@ -44,3 +44,6 @@ npm-debug.log*
 
 # ===== 本地工具配置 =====
 .claude/
+
+# Local Netlify folder
+.netlify
