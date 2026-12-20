@@ -1,10 +1,10 @@
 // ============================================================
 // app.js — MediaPipe 手势识别 + 全部 UI 交互
 // ============================================================
-import { bootScene, addPhoto, removePhoto, getScreenPhotos, highlightPhoto, pulsePhoto } from "./main.js";
+import { bootScene, addPhoto, removePhoto, highlightPhoto } from "./main.js";
 import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
-import { gesture, photos, bus } from "./store.js";
-import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, togglePreviewMode, config as learnConfig } from "./gesture-learn.js";
+import { gesture, photos, bus, clamp, lerp, smoothstep, dist } from "./store.js";
+import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, config as learnConfig, angleAt } from "./gesture-learn.js";
 
 console.log("✅ app.js loaded");
 
@@ -24,9 +24,7 @@ const els = {
   webcam: $("webcam"),
   overlay: $("hand-overlay"),
   handCount: $("hand-count"),
-  tracking: $("camera-tracking"),
   videoPlaceholder: $("video-placeholder"),
-  gesturePill: $("gesture-pill"),
   gestureTitle: $("gesture-title"),
   gestureSub: $("gesture-sub"),
   gestureMeter: $("gesture-meter"),
@@ -51,9 +49,7 @@ const els = {
   viewerClose: $("viewer-close"),
   toast: $("toast"),
   toastText: $("toast-text"),
-  toastStar: $("toast-star"),
   dedicationName: $("dedication-name"),
-  dedicationFoot: $("dedication-foot"),
   dedicationEdit: $("dedication-edit"),
   dedicationEditor: $("dedication-editor"),
   dedicationEditorScrim: $("dedication-editor-scrim"),
@@ -110,19 +106,10 @@ let currentLandmarks = [];  // 当前帧手部关键点，供全屏追踪可视�
 let leadHandIdx = 0;        // 主导手索引（做「9」手势检测用）
 let trackingVisible = true; // 全屏追踪可视化开关（V 键切换）
 
-const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
-const lerp = (a, b, t) => a + (b - a) * t;
-const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
-const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const now = () => performance.now();
 
-/**
- * 一键重置所有手势识别状态。
- * 快速切换手势时，迟滞状态 / 冷却 / 边沿检测可能卡在旧手势上，
- * 以前只能把手移出摄像头框再放进来触发「无手分支」来清零。
- * 现在按 R 直接瞬时清干净，下一帧立刻按新手势重新判定。
- */
-function resetGestureState() {
+/** 清空规则层的迟滞状态 / 冷却 / 边沿检测（R 键与训练面板「重置识别」共用） */
+function resetRuleState() {
   pinchStates[0] = pinchStates[1] = false;
   pointStates[0] = pointStates[1] = false;
   okStates[0] = okStates[1] = false;
@@ -135,6 +122,16 @@ function resetGestureState() {
   lastPalmAngleTime = 0;
   smoothSpin = 0;
   smoothOpenness = 0;
+}
+
+/**
+ * 一键重置所有手势识别状态。
+ * 快速切换手势时，迟滞状态 / 冷却 / 边沿检测可能卡在旧手势上，
+ * 以前只能把手移出摄像头框再放进来触发「无手分支」来清零。
+ * 现在按 R 直接瞬时清干净，下一帧立刻按新手势重新判定。
+ */
+function resetGestureState() {
+  resetRuleState();
   resetRecognition();           // 清 ML 侧预测/保持/边沿
   showToast("识别状态已重置 · 请重新摆手势", 1500);
 }
@@ -172,25 +169,12 @@ window.addEventListener("keydown", (e) => {
     resetGestureState();
   }
   if (e.key === "p" || e.key === "P") {
-    const on = togglePreviewMode();
-    showToast(on ? "净屏观赏 · 树仍随手而动（点右上「退出观赏」或按 P 返回）" : "已退出净屏观赏", 2000);
+    if (learnConfig.previewMode) exitCinema(); else enterCinema();
   }
 });
 
 // 训练面板的「重置识别」按钮 → 清规则层迟滞状态（ML 侧已由面板清）
-bus.on("ui:reset-gesture", () => {
-  pinchStates[0] = pinchStates[1] = false;
-  pointStates[0] = pointStates[1] = false;
-  okStates[0] = okStates[1] = false;
-  pinchSince[0] = pinchSince[1] = 0;
-  pointSince[0] = pointSince[1] = 0;
-  okSince[0] = okSince[1] = 0;
-  okPrev = false;
-  okCooldownUntil = 0;
-  lastPalmAngle = null;
-  lastPalmAngleTime = 0;
-  smoothSpin = 0;
-});
+bus.on("ui:reset-gesture", resetRuleState);
 function renderDebug(text) {
   if (!debugOn) return;
   ensureDebugPanel().textContent = text;
@@ -212,7 +196,8 @@ bus.on("ui:toast", ({ msg, dur }) => showToast(msg, dur));
    一·五、题字（To: xxx）—— 编辑 / 自适应字号 / 本地保存
    ============================================================ */
 const DEDICATION_KEY = "xmas-dedication-v1";
-let dedicationText = "亲爱的";
+const DEFAULT_DEDICATION = "赵子言";
+let dedicationText = DEFAULT_DEDICATION;
 
 // 依据字数与中文占比计算合适的字号，保证长文本不会撑破容器或遮挡圣诞树
 function fitName(el, text) {
@@ -288,8 +273,8 @@ window.addEventListener("resize", () => {
 
 // 初始化：读取本地保存的题字
 (() => {
-  let saved = "亲爱的";
-  try { saved = localStorage.getItem(DEDICATION_KEY) ?? "亲爱的"; } catch (e) { /* 忽略 */ }
+  let saved = DEFAULT_DEDICATION;
+  try { saved = localStorage.getItem(DEDICATION_KEY) ?? DEFAULT_DEDICATION; } catch (e) { /* 忽略 */ }
   applyDedication(saved);
 })();
 
@@ -347,16 +332,9 @@ const CONNECTIONS = [
   [13,17],[17,18],[18,19],[19,20],[0,17],
 ];
 
-function angleAt(a, b, c) {
-  const v1x = a.x - b.x, v1y = a.y - b.y;
-  const v2x = c.x - b.x, v2y = c.y - b.y;
-  const m = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) || 1e-6;
-  return Math.acos(clamp((v1x * v2x + v1y * v2y) / m, -1, 1)) * 180 / Math.PI;
-}
-
 function classifyHand(lm, handIdx) {
   const wrist = lm[0];
-  const scale = Math.max(dist2(wrist, lm[9]), 0.02);
+  const scale = Math.max(dist(wrist, lm[9]), 0.02);
   const fingers = [[5,6,8], [9,10,12], [13,14,16], [17,18,20]];
   let total = 0;
   const exts = [];
@@ -365,8 +343,8 @@ function classifyHand(lm, handIdx) {
     const deg = angleAt(lm[mcp], lm[pip], lm[tip]);
     const angleExt = clamp((deg - 60) / 82);            // 60°→0, 142°→1
     // ② 距离法：指尖到手腕 / 指根到手腕。伸直时比值明显 >1，弯曲时接近 1
-    const mcpD = dist2(lm[mcp], wrist);
-    const tipD = dist2(lm[tip], wrist);
+    const mcpD = dist(lm[mcp], wrist);
+    const tipD = dist(lm[tip], wrist);
     const distExt = clamp((tipD / (mcpD + 1e-6) - 1.08) / 0.55); // 1.08→0, 1.63→1
     // 融合：角度为主、距离为辅，互补两种失效姿态（侧对镜头 / 指向镜头）
     const e = clamp(angleExt * 0.7 + distExt * 0.3);
@@ -382,17 +360,13 @@ function classifyHand(lm, handIdx) {
   // 食指在 PIP 关节处的弯曲角：伸直约 165°
   const indexBend = angleAt(lm[5], lm[6], lm[8]);
   // 食指指尖相对其余三指尖的「伸出距离」——比 2D 角度更抗手掌侧转
-  const tipD = [8, 12, 16, 20].map((i) => dist2(lm[i], wrist));
+  const tipD = [8, 12, 16, 20].map((i) => dist(lm[i], wrist));
   const indexReach = tipD[0] / ((tipD[1] + tipD[2] + tipD[3]) / 3 + 1e-6);
-
-  // —— 拇指状态：拇指尖(4)到小指根(17)的距离相对掌长，判断拇指是否张开 ——
-  const thumbSpread = dist2(lm[4], lm[17]) / scale;
-  const thumbOpen = thumbSpread > 0.95;
 
   // 捏合：拇指尖与食指尖贴近，**且其余手指不是全弯**（全弯=握拳，必须排除）
   // 这是修复「握拳被误判为捏合」的关键：握拳时拇指搭在食指上距离也很近，
   // 但握拳的三指 exts 都很低；真正的捏合/OK 其余三指是伸开的。
-  const pinchRatio = dist2(lm[4], lm[8]) / scale;
+  const pinchRatio = dist(lm[4], lm[8]) / scale;
   const fingersCurled = othersAvg < 0.34;   // 其余三指基本都弯着 → 视为握拳倾向
   const tHand = performance.now();
   const wasPinch = pinchStates[handIdx];
@@ -449,11 +423,8 @@ function classifyHand(lm, handIdx) {
   const palmAngle = angleH + diff * 0.5;
 
   return {
-    openness, pinch, point, ok, indexBend, indexReach, palmAngle, exts, thumbOpen, pinchRatio,
+    openness, pinch, point, ok, indexBend, indexReach, palmAngle, exts, pinchRatio,
     palm: { x: cx, y: cy },
-    pinchPoint: { x: (lm[4].x + lm[8].x) / 2, y: (lm[4].y + lm[8].y) / 2 },
-    index: { x: lm[8].x, y: lm[8].y },
-    pip8: lm[6], mcp8: lm[5], dip8: lm[7], thumbTip: lm[4],
   };
 }
 
@@ -482,7 +453,6 @@ function updateGesture(results) {
     pointSince[0] = pointSince[1] = 0;
     pinchSince[0] = pinchSince[1] = 0;
     okSince[0] = okSince[1] = 0;
-    gesture.pathActive = false;
     gesture.mode = "idle";
     renderDebug("未检测到手\n把手伸到摄像头前试试");
     return list;
@@ -516,7 +486,6 @@ function updateGesture(results) {
   if (pointerIdx < 0) pointerIdx = 0;
   leadHandIdx = pointerIdx;
   const pointer = hs[pointerIdx] || hs[0];
-  const pincer = hs.find(h => h.pinch) || pointer;
   const okHand = hs.find(h => h.ok) || pointer;
 
   // —— 手掌顺/逆时针旋转 → 角速度 ——
@@ -557,20 +526,13 @@ function updateGesture(results) {
   if (!gesture.spinActive) gesture.spin = 0;
 
   // 镜像到用户看到的画面
-  const mx = (p) => 1 - p.x;
-  gesture.indexX = mx(pointer.index);
-  gesture.indexY = pointer.index.y;
-  gesture.pointX = mx(pointer.index);
-  gesture.pointY = pointer.index.y;
-  gesture.pinchX = mx(pincer.pinchPoint);
-  gesture.pinchY = pincer.pinchPoint.y;
-  gesture.palmX = mx(pointer.palm.x);
-  gesture.palmY = pointer.palm.y;
+  const palmX = 1 - pointer.palm.x;
+  const palmY = pointer.palm.y;
 
   // 双手：手掌间距 → 整体缩放；单手：张合度 → 轻微缩放（均平滑）
   let rawScale;
   if (hs.length >= 2) {
-    const span = dist2(hs[0].palm, hs[1].palm);
+    const span = dist(hs[0].palm, hs[1].palm);
     rawScale = lerp(0.72, 1.62, smoothstep(0.12, 0.68, span));
   } else {
     rawScale = 0.82 + 0.36 * gesture.openness;
@@ -579,11 +541,10 @@ function updateGesture(results) {
   gesture.scale = smoothScale;
 
   // 手掌运动路径
-  gesture.palmPath.push({ x: gesture.palmX, y: gesture.palmY, t: now() });
+  gesture.palmPath.push({ x: palmX, y: palmY, t: now() });
   const cutoff = now() - 1400;
   while (gesture.palmPath.length && gesture.palmPath[0].t < cutoff) gesture.palmPath.shift();
   if (gesture.palmPath.length > 48) gesture.palmPath.shift();
-  gesture.pathActive = gesture.palmPath.length > 3;
 
   // 模式优先级：OK > 指向 > 捏合 > 旋转 > 握拳/张开
   gesture.mode = gesture.ok ? "ok"
@@ -611,34 +572,44 @@ function updateGesture(results) {
 /* ============================================================
    四、2D 绘制：手部骨架 + 手掌轨迹
    ============================================================ */
+const TAU = Math.PI * 2;
+let trailPainted = false;
+
 function drawOverlay(landmarksList) {
   const w = els.overlay.width, h = els.overlay.height;
   overlayCtx.clearRect(0, 0, w, h);
+  if (!landmarksList.length) return;
   const accent = gesture.pinch ? "#ffe6a8" : gesture.point ? "#bfe9d3" : "#f0d9a6";
+  const lineW = Math.max(2, w / 420);
+  const jointR = Math.max(2.4, w / 340);
 
   landmarksList.forEach((lm, hi) => {
-    overlayCtx.strokeStyle = accent;
     overlayCtx.globalAlpha = 0.85;
-    overlayCtx.lineWidth = Math.max(2, w / 420);
     overlayCtx.lineCap = "round";
+    // 所有骨骼连线合成一条路径，一次 stroke（原来每条线各 stroke 一次）
+    overlayCtx.strokeStyle = accent;
+    overlayCtx.lineWidth = lineW;
+    overlayCtx.beginPath();
     for (const [a, b] of CONNECTIONS) {
-      overlayCtx.beginPath();
       overlayCtx.moveTo(lm[a].x * w, lm[a].y * h);
       overlayCtx.lineTo(lm[b].x * w, lm[b].y * h);
-      overlayCtx.stroke();
     }
+    overlayCtx.stroke();
+    // 所有关节合成一条路径，一次 fill
+    overlayCtx.fillStyle = "rgba(255,232,184,0.9)";
+    overlayCtx.beginPath();
     for (const p of lm) {
-      overlayCtx.beginPath();
-      overlayCtx.arc(p.x * w, p.y * h, Math.max(2.4, w / 340), 0, Math.PI * 2);
-      overlayCtx.fillStyle = "rgba(255,232,184,0.9)";
-      overlayCtx.fill();
+      const x = p.x * w, y = p.y * h;
+      overlayCtx.moveTo(x + jointR, y);
+      overlayCtx.arc(x, y, jointR, 0, TAU);
     }
+    overlayCtx.fill();
     // 捏合高亮圈
     if (pinchStates[hi]) {
       const x = (lm[4].x + lm[8].x) / 2 * w;
       const y = (lm[4].y + lm[8].y) / 2 * h;
       overlayCtx.beginPath();
-      overlayCtx.arc(x, y, 18, 0, Math.PI * 2);
+      overlayCtx.arc(x, y, 18, 0, TAU);
       overlayCtx.strokeStyle = "rgba(255,226,160,0.9)";
       overlayCtx.lineWidth = 2;
       overlayCtx.stroke();
@@ -654,6 +625,7 @@ function resizeTrail() {
   els.trail.style.width = window.innerWidth + "px";
   els.trail.style.height = window.innerHeight + "px";
   trailCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  trailPainted = false;   // 画布尺寸变化会清空内容
 }
 window.addEventListener("resize", resizeTrail);
 resizeTrail();
@@ -661,11 +633,19 @@ resizeTrail();
 // 全屏视觉：手掌轨迹 + 手部骨架 + 食指指尖准星（镜像坐标，与用户视角一致）
 function drawTrail() {
   const W = window.innerWidth, H = window.innerHeight;
+  const path = gesture.palmPath;
+  const showPath = path.length >= 3;
+  const showHands = trackingVisible && currentLandmarks.length > 0;
+  // 没有任何可画内容时直接返回；之前画过才清一次，避免空闲时每帧全屏 clearRect
+  if (!showPath && !showHands) {
+    if (trailPainted) { trailCtx.clearRect(0, 0, W, H); trailPainted = false; }
+    return;
+  }
+  trailPainted = true;
   trailCtx.clearRect(0, 0, W, H);
 
   // —— 手掌运动轨迹 ——
-  const path = gesture.palmPath;
-  if (path.length >= 3) {
+  if (showPath) {
     for (let i = 1; i < path.length; i++) {
       const a = path[i - 1], b = path[i];
       const age = clamp((now() - b.t) / 1400);
@@ -685,11 +665,11 @@ function drawTrail() {
     g.addColorStop(1, "rgba(255,200,120,0)");
     trailCtx.fillStyle = g;
     trailCtx.beginPath();
-    trailCtx.arc(last.x * W, last.y * H, 26, 0, Math.PI * 2);
+    trailCtx.arc(last.x * W, last.y * H, 26, 0, TAU);
     trailCtx.fill();
   }
 
-  if (!trackingVisible || !currentLandmarks.length) return;
+  if (!showHands) return;
 
   // media landmark 是摄像头原始坐标（未镜像）；屏幕坐标需 x → 1-x
   const sx = (p) => (1 - p.x) * W;
@@ -699,30 +679,31 @@ function drawTrail() {
   const dot = isPoint ? "rgba(170,255,220," : "rgba(232,240,255,";
 
   currentLandmarks.forEach((lm) => {
-    // 骨架连线（低透明度，不喧宾夺主）
+    // 骨架连线（低透明度，不喧宾夺主）：整只手合成一条路径一次 stroke
     trailCtx.strokeStyle = line + "0.32)";
     trailCtx.lineWidth = 2;
     trailCtx.lineCap = "round";
+    trailCtx.beginPath();
     for (const [a, b] of CONNECTIONS) {
-      trailCtx.beginPath();
       trailCtx.moveTo(sx(lm[a]), sy(lm[a]));
       trailCtx.lineTo(sx(lm[b]), sy(lm[b]));
-      trailCtx.stroke();
     }
-    // 关节小点
+    trailCtx.stroke();
+    // 关节小点：合成一条路径一次 fill
     trailCtx.fillStyle = dot + "0.55)";
+    trailCtx.beginPath();
     for (let i = 0; i < lm.length; i++) {
-      trailCtx.beginPath();
-      trailCtx.arc(sx(lm[i]), sy(lm[i]), i === 8 ? 3.4 : 2, 0, Math.PI * 2);
-      trailCtx.fill();
+      const x = sx(lm[i]), y = sy(lm[i]), r = i === 8 ? 3.4 : 2;
+      trailCtx.moveTo(x + r, y);
+      trailCtx.arc(x, y, r, 0, TAU);
     }
+    trailCtx.fill();
   });
 
   // —— 主导手的食指指尖准星 + 指向射线 ——
   const lead = currentLandmarks[0];
   if (lead) {
     const ix = sx(lead[8]), iy = sy(lead[8]);
-    const pip = lead[6];
     // 指向射线：从手腕→指尖方向继续延伸（镜像后的方向）
     const wx = sx(lead[0]), wy = sy(lead[0]);
     let dx = ix - wx, dy = iy - wy;
@@ -749,29 +730,24 @@ function drawTrail() {
     trailCtx.strokeStyle = ringColor + (0.45 + pulse * 0.4) + ")";
     trailCtx.lineWidth = 2;
     trailCtx.beginPath();
-    trailCtx.arc(ix, iy, baseR + pulse * 4, 0, Math.PI * 2);
+    trailCtx.arc(ix, iy, baseR + pulse * 4, 0, TAU);
     trailCtx.stroke();
-    // 十字刻度
+    // 十字刻度：四条短线合成一条路径一次 stroke
     trailCtx.strokeStyle = ringColor + "0.8)";
     trailCtx.lineWidth = 1.6;
-    for (const [x1, y1, x2, y2] of [
-      [ix - baseR - 9, iy, ix - baseR + 1, iy],
-      [ix + baseR - 1, iy, ix + baseR + 9, iy],
-      [ix, iy - baseR - 9, ix, iy - baseR + 1],
-      [ix, iy + baseR - 1, ix, iy + baseR + 9],
-    ]) {
-      trailCtx.beginPath();
-      trailCtx.moveTo(x1, y1);
-      trailCtx.lineTo(x2, y2);
-      trailCtx.stroke();
-    }
+    trailCtx.beginPath();
+    trailCtx.moveTo(ix - baseR - 9, iy); trailCtx.lineTo(ix - baseR + 1, iy);
+    trailCtx.moveTo(ix + baseR - 1, iy); trailCtx.lineTo(ix + baseR + 9, iy);
+    trailCtx.moveTo(ix, iy - baseR - 9); trailCtx.lineTo(ix, iy - baseR + 1);
+    trailCtx.moveTo(ix, iy + baseR - 1); trailCtx.lineTo(ix, iy + baseR + 9);
+    trailCtx.stroke();
     // 中心光点
     const cg = trailCtx.createRadialGradient(ix, iy, 0, ix, iy, 10);
     cg.addColorStop(0, isPoint ? "rgba(210,255,235,0.95)" : "rgba(255,240,205,0.9)");
     cg.addColorStop(1, "rgba(255,255,255,0)");
     trailCtx.fillStyle = cg;
     trailCtx.beginPath();
-    trailCtx.arc(ix, iy, 10, 0, Math.PI * 2);
+    trailCtx.arc(ix, iy, 10, 0, TAU);
     trailCtx.fill();
   }
 }
@@ -779,29 +755,46 @@ function drawTrail() {
 /* ============================================================
    五、UI 状态更新
    ============================================================ */
+const HUD_LABELS = {
+  idle: ["等待手势", "张开手掌，让树在光里舒展", 0.15],
+  fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1],    // 进度条在 fist/open 下按 openness 实时计算
+  open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", 1],
+  pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
+  spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", 0.7],
+  point: ["指尖 · 牵引", "食指牵引星光，让光随笔尖流动", 1],
+  ok: ["OK · 心愿", "星光四散，一句只给你的话", 1],
+};
+const HUD_FALLBACK = ["等待手势", "", 0.2];
+let dockItems = null;
+let hudLastMode = null;
+let hudLastHands = -1;
+let hudLastPresent = null;
+
 function updateHUD() {
-  const label = {
-    idle: ["等待手势", "张开手掌，让树在光里舒展", 0.15],
-    fist: ["握拳 · 聚合", "星光收拢，化作一棵圣诞树", 1 - gesture.openness],
-    open: ["张开 · 绽放", "双手开合，缩放并扩散这棵树", gesture.openness],
-    pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
-    spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", 0.7],
-    point: ["指尖 · 牵引", "食指牵引星光，让光随笔尖流动", 1],
-    ok: ["OK · 心愿", "星光四散，一句只给你的话", 1],
-  }[gesture.mode] || ["等待手势", "", 0.2];
-
-  els.gestureTitle.textContent = label[0];
-  els.gestureSub.textContent = label[1];
-  els.gestureMeter.style.transform = `scaleX(${clamp(label[2], 0.08, 1)})`;
-
-  const dockMode = gesture.mode === "pinch" ? "point" : gesture.mode;
-  els.gestureDock.querySelectorAll(".gesture-item").forEach(item => {
-    item.classList.toggle("is-active", item.dataset.gesture === dockMode);
-  });
-
-  els.handCount.textContent = gesture.handCount + " / 2";
-  els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
-  els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
+  const mode = gesture.mode;
+  const liveMeter = mode === "fist" || mode === "open";
+  // 标题/副标题/常亮进度条只在模式切换时写 DOM；dock 高亮同理
+  if (mode !== hudLastMode) {
+    hudLastMode = mode;
+    const label = HUD_LABELS[mode] || HUD_FALLBACK;
+    els.gestureTitle.textContent = label[0];
+    els.gestureSub.textContent = label[1];
+    if (!liveMeter) els.gestureMeter.style.transform = `scaleX(${clamp(label[2], 0.08, 1)})`;
+    if (!dockItems) dockItems = [...els.gestureDock.querySelectorAll(".gesture-item")];
+    for (const item of dockItems) item.classList.toggle("is-active", item.dataset.gesture === mode);
+  }
+  if (liveMeter) {
+    els.gestureMeter.style.transform = `scaleX(${clamp(mode === "fist" ? 1 - gesture.openness : gesture.openness, 0.08, 1)})`;
+  }
+  if (gesture.handCount !== hudLastHands) {
+    hudLastHands = gesture.handCount;
+    els.handCount.textContent = gesture.handCount + " / 2";
+  }
+  if (gesture.handPresent !== hudLastPresent) {
+    hudLastPresent = gesture.handPresent;
+    els.cameraPanel.classList.toggle("is-tracking", gesture.handPresent);
+    els.videoPlaceholder.style.opacity = gesture.handPresent ? "0" : "1";
+  }
 }
 
 /* ============================================================
@@ -1112,12 +1105,12 @@ function showWelcomeOnce() {
   let seen = false;
   try { seen = localStorage.getItem(WELCOME_SEEN_KEY) === "1"; } catch (e) { /* 忽略 */ }
   if (seen || !els.welcomeCard) return;
-  const reveal = () => {
+  // 延时展示与 14 秒自动收起都登记在 welcomeTimer 上，dismissWelcome 可一并取消，
+  // 避免「刚进净屏就被标记已看过、退出后又冒出来」的竞态
+  welcomeTimer = setTimeout(() => {
     els.welcomeCard.classList.add("is-visible");
-    // 14 秒后自动收起（用户仍可随时手动关）；看过一次就不再打扰
     welcomeTimer = setTimeout(dismissWelcome, 14000);
-  };
-  setTimeout(reveal, 1400);
+  }, 1400);
 }
 function dismissWelcome() {
   if (welcomeTimer) { clearTimeout(welcomeTimer); welcomeTimer = null; }
@@ -1138,29 +1131,43 @@ function enterExperience(withCamera) {
   showWelcomeOnce();
 }
 
+let cameraStarting = false;   // 防连点重入：等待模型/授权期间重复点击只生效一次
 async function startCamera() {
   if (stream) { enterExperience(true); startLoop(); return; }
+  if (cameraStarting) return;
+  cameraStarting = true;
+  try {
+    // 模型未就绪时先等待，而不是静默无响应
+    if (!handLandmarker) {
+      els.startLabel.textContent = "模型加载中…";
+      setStatus("手势模型加载中，请稍候…");
+      const ok = await modelReady;
+      if (!ok || !handLandmarker) {
+        showToast("手势模型加载失败，请刷新页面重试", 4500);
+        return;
+      }
+    }
 
-  // 模型未就绪时先等待，而不是静默无响应
-  if (!handLandmarker) {
-    els.startLabel.textContent = "模型加载中…";
-    setStatus("手势模型加载中，请稍候…");
-    const ok = await modelReady;
-    if (!ok || !handLandmarker) {
-      els.startLabel.textContent = "开启摄像头";
-      showToast("手势模型加载失败，请刷新页面重试", 4500);
+    els.startLabel.textContent = "正在开启…";
+    let s;
+    try {
+      s = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      stream = s;
+      els.webcam.srcObject = s;
+      await els.webcam.play();
+    } catch (e) {
+      // 失败时释放已拿到的摄像头轨道并清空 stream，否则下次点击会误入「已开启」分支
+      console.error(e);
+      s?.getTracks().forEach(t => t.stop());
+      stream = null;
+      els.webcam.srcObject = null;
+      els.webcam.classList.remove("is-playing");
+      showToast("摄像头开启失败：" + (e.message || e.name), 4200);
       return;
     }
-  }
-
-  els.startLabel.textContent = "正在开启…";
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
-      audio: false,
-    });
-    els.webcam.srcObject = stream;
-    await els.webcam.play();
     els.overlay.width = els.webcam.videoWidth || 1280;
     els.overlay.height = els.webcam.videoHeight || 720;
     els.webcam.classList.add("is-playing");
@@ -1168,11 +1175,10 @@ async function startCamera() {
     enterExperience(true);
     startLoop();
     showToast("摄像头已开启 · 试试握拳与张开 ✦", 3600);
-  } catch (e) {
-    console.error(e);
-    showToast("摄像头开启失败：" + (e.message || e.name), 4200);
+  } finally {
+    cameraStarting = false;
+    els.startLabel.textContent = "开启摄像头";
   }
-  els.startLabel.textContent = "开启摄像头";
 }
 
 els.startCamera.addEventListener("click", startCamera);

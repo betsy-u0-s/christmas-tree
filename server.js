@@ -2,7 +2,14 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 
-const PORT = 5173;
+const DEFAULT_PORT = 5173;
+const PORT = (() => {
+  const n = Number(process.env.PORT);
+  return Number.isInteger(n) && n > 0 && n < 65536 ? n : DEFAULT_PORT;
+})();
+// 默认只监听本机回环，与 README / 启动日志里的 127.0.0.1 一致，也避免照片被局域网访问；
+// 需要局域网共享时用 HOST=0.0.0.0 node server.js
+const HOST = process.env.HOST || "127.0.0.1";
 const ROOT = __dirname;
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -49,7 +56,54 @@ function scanRootPhotos() {
   return out;
 }
 
+function sendText(res, code, text, extraHeaders = {}) {
+  res.writeHead(code, { "Content-Type": "text/plain; charset=utf-8", ...extraHeaders });
+  res.end(text);
+}
+
+/** 静态文件：流式发送 + ETag/304 协商缓存 */
+function serveStatic(req, res, fp, urlPath) {
+  fs.stat(fp, (err, st) => {
+    if (err || !st.isFile()) {
+      if (err && err.code !== "ENOENT" && err.code !== "ENOTDIR") {
+        console.error("读取文件失败", urlPath, err);
+        sendText(res, 500, "500 Internal Server Error");
+      } else {
+        sendText(res, 404, "404 Not Found");
+      }
+      return;
+    }
+    const ext = path.extname(fp).toLowerCase();
+    const etag = `W/"${st.size}-${Math.floor(st.mtimeMs)}"`;
+    const headers = {
+      "Content-Type": MIME[ext] || "application/octet-stream",
+      "Cache-Control": /^\/vendor\//.test(urlPath) || ext === ".task" ? "public, max-age=86400" : "no-cache",
+      "ETag": etag,
+      "Last-Modified": st.mtime.toUTCString(),
+    };
+    if (req.headers["if-none-match"] === etag) {
+      res.writeHead(304, headers);
+      res.end();
+      return;
+    }
+    headers["Content-Length"] = st.size;
+    res.writeHead(200, headers);
+    if (req.method === "HEAD") { res.end(); return; }
+    const stream = fs.createReadStream(fp);
+    stream.on("error", (e) => {
+      console.error("流式发送失败", urlPath, e);
+      res.destroy(e);
+    });
+    stream.pipe(res);
+  });
+}
+
 const server = http.createServer((req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    sendText(res, 405, "405 Method Not Allowed", { "Allow": "GET, HEAD" });
+    return;
+  }
+
   // 统一解码 URL（支持中文文件名），去掉查询串
   let urlPath;
   try { urlPath = decodeURIComponent((req.url || "/").split("?")[0]); }
@@ -60,32 +114,35 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/api/photos") {
     const body = JSON.stringify({ photos: scanRootPhotos() });
     res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-    res.end(body);
+    res.end(req.method === "HEAD" ? undefined : body);
     return;
   }
 
-  // 静态文件：限制在根目录内，防止路径穿越
+  // 静态文件：限制在根目录内，防止路径穿越；同时拒绝 .git/.claude 等隐藏文件
   const fp = path.resolve(ROOT, "." + urlPath);
   if (fp !== ROOT && !fp.startsWith(ROOT + path.sep)) {
-    res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end("403 Forbidden");
+    sendText(res, 403, "403 Forbidden");
     return;
   }
-  const ext = path.extname(fp).toLowerCase();
-  const ctype = MIME[ext] || "application/octet-stream";
-  fs.readFile(fp, (err, data) => {
-    if (err) {
-      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("404 Not Found");
-      return;
-    }
-    res.writeHead(200, { "Content-Type": ctype });
-    res.end(data);
-  });
+  const rel = path.relative(ROOT, fp);
+  if (rel.split(path.sep).some((seg) => seg.startsWith("."))) {
+    sendText(res, 404, "404 Not Found");
+    return;
+  }
+  serveStatic(req, res, fp, urlPath);
 });
 
-server.listen(PORT, () => {
-  console.log(`✅ Server running at http://127.0.0.1:${PORT}`);
+server.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`❌ 端口 ${PORT} 已被占用，可用其他端口启动：PORT=5174 node server.js`);
+  } else {
+    console.error("❌ 服务器启动失败：", err);
+  }
+  process.exitCode = 1;
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`✅ Server running at http://${HOST === "0.0.0.0" ? "127.0.0.1" : HOST}:${PORT}`);
   const n = scanRootPhotos().length;
   console.log(`🖼️  根目录检测到 ${n} 张图片，将自动挂到树上`);
 });

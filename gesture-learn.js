@@ -12,7 +12,7 @@
 // 依赖：仅 store.js（读取 gesture 状态写回预测结果）
 // ============================================================
 
-import { gesture, bus } from "./store.js";
+import { gesture, bus, clamp, dist } from "./store.js";
 
 /* --------------------- 类别定义 --------------------- */
 export const CLASSES = [
@@ -33,9 +33,7 @@ const LS_CFG = "xmas_gesture_cfg_v1";
 const FEAT_DIM = 52;
 
 /* --------------------- 数学工具 --------------------- */
-const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
-const d2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-function angleAt(a, b, c) {
+export function angleAt(a, b, c) {
   const v1x = a.x - b.x, v1y = a.y - b.y;
   const v2x = c.x - b.x, v2y = c.y - b.y;
   const m = Math.hypot(v1x, v1y) * Math.hypot(v2x, v2y) || 1e-6;
@@ -49,8 +47,8 @@ export function extractFeatures(lm) {
   if (!lm || lm.length < 21) return null;
   const wrist = lm[0];
   // 掌长基准：腕 → 中指根(9)，兜底用食指根(5)
-  let palm = d2(wrist, lm[9]);
-  if (palm < 1e-4) palm = d2(wrist, lm[5]);
+  let palm = dist(wrist, lm[9]);
+  if (palm < 1e-4) palm = dist(wrist, lm[5]);
   palm = Math.max(palm, 1e-4);
 
   // 归一化旋转：把「腕→中指根」旋到正上方 (0,-1)
@@ -80,10 +78,10 @@ export function extractFeatures(lm) {
   for (const deg of bends) f[p++] = deg / 180; // 5 维 → 47
 
   // 4 指指尖伸出比（指尖到腕 / 掌长）
-  for (const tip of [8, 12, 16, 20]) f[p++] = d2(wrist, lm[tip]) / palm; // → 51
+  for (const tip of [8, 12, 16, 20]) f[p++] = dist(wrist, lm[tip]) / palm; // → 51
 
   // 捏合比（拇指尖 ↔ 食指尖 / 掌长）
-  f[p++] = d2(lm[4], lm[8]) / palm; // → 52
+  f[p++] = dist(lm[4], lm[8]) / palm; // → 52
 
   return f;
 }
@@ -91,6 +89,18 @@ export function extractFeatures(lm) {
 /* ============================================================
    二、记忆库（localStorage 持久化）
    ============================================================ */
+const validSample = (s) => !!(s && Array.isArray(s.f) && s.f.length === FEAT_DIM && KEY_INDEX[s.label] !== undefined);
+
+// 连续采集时每 90ms 就会 add 一条样本，若每条都同步 JSON.stringify + 写 localStorage 会卡主线程；
+// 改为防抖写入，清空/导入时立即落盘，页面关闭前兜底刷写一次。
+let saveTimer = 0;
+function flushWrite() {
+  if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
+  try { localStorage.setItem(LS_DATA, JSON.stringify(dataset.samples)); }
+  catch (e) { console.warn("[learn] 记忆库保存失败", e); }
+}
+if (typeof window !== "undefined") window.addEventListener("pagehide", () => { if (saveTimer) flushWrite(); });
+
 export const dataset = {
   samples: [],
 
@@ -98,13 +108,14 @@ export const dataset = {
     try {
       const raw = localStorage.getItem(LS_DATA);
       const parsed = raw ? JSON.parse(raw) : [];
-      this.samples = Array.isArray(parsed) ? parsed.filter(s => s && Array.isArray(s.f) && s.f.length === FEAT_DIM && KEY_INDEX[s.label] !== undefined) : [];
+      this.samples = Array.isArray(parsed) ? parsed.filter(validSample) : [];
     } catch (e) { this.samples = []; }
     return this.samples;
   },
-  save() {
-    try { localStorage.setItem(LS_DATA, JSON.stringify(this.samples)); }
-    catch (e) { console.warn("[learn] 记忆库保存失败", e); }
+  save(immediate = false) {
+    if (immediate) { flushWrite(); return; }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushWrite, 400);
   },
   add(features, label) {
     if (!features || KEY_INDEX[label] === undefined) return false;
@@ -112,9 +123,9 @@ export const dataset = {
     this.save();
     return true;
   },
-  clear() { this.samples = []; this.save(); },
+  clear() { this.samples = []; this.save(true); },
   counts() {
-    const c = Object.fromEntries(CLASS_KEYS.map(k => [k, 0]));
+    const c = zeroScores();
     for (const s of this.samples) c[s.label]++;
     return c;
   },
@@ -129,11 +140,11 @@ export const dataset = {
       if (!Array.isArray(arr)) throw new Error("格式不对");
       let n = 0;
       for (const s of arr) {
-        if (s && Array.isArray(s.f) && s.f.length === FEAT_DIM && KEY_INDEX[s.label] !== undefined) {
+        if (validSample(s)) {
           this.samples.push({ f: s.f, label: s.label, t: s.t || Date.now() }); n++;
         }
       }
-      this.save();
+      this.save(true);
       return n;
     } catch (e) { throw new Error("导入失败：" + e.message); }
   },
@@ -142,35 +153,60 @@ export const dataset = {
 /* ============================================================
    三、k-NN 即时学习分类器（距离加权投票）
    ============================================================ */
-function euclid(a, b) {
-  let s = 0;
-  for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; }
-  return Math.sqrt(s);
+function zeroScores() {
+  const s = {};
+  for (const k of CLASS_KEYS) s[k] = 0;
+  return s;
 }
 
-function predictKNN(features, k = 7) {
+/** 由各类别得分汇总出统一预测结构（k-NN 与神经网络共用，保证置信度/间隔口径一致） */
+function summarizeScores(scores) {
+  let best = CLASS_KEYS[0], bestScore = 0, second = 0;
+  for (const k of CLASS_KEYS) {
+    const v = scores[k];
+    if (v > bestScore) { second = bestScore; bestScore = v; best = k; }
+    else if (v > second) second = v;
+  }
+  return { label: best, confidence: bestScore, margin: bestScore - second, scores };
+}
+
+// k-NN 热路径：复用定长缓冲区，只维护距离最小的 k 个样本（插入排序），
+// 不创建中间对象、不做整体排序——每帧调用也不会产生 GC 压力。
+const KNN_K = 7;
+const knnDist = new Float64Array(KNN_K);
+const knnIdx = new Int32Array(KNN_K);
+
+function predictKNN(features, k = KNN_K) {
   const S = dataset.samples;
   if (!S.length || !features) return null;
-  const kk = Math.min(k, S.length);
-  // 取最近的 kk 个
-  const near = new Array(S.length);
-  for (let i = 0; i < S.length; i++) near[i] = { s: S[i], d: euclid(features, S[i].f) };
-  near.sort((a, b) => a.d - b.d);
-  const top = near.slice(0, kk);
+  const kk = Math.min(k, KNN_K, S.length);
+  const n = features.length;
+  let filled = 0;
+  for (let i = 0; i < S.length; i++) {
+    const f = S[i].f;
+    let s = 0;
+    for (let j = 0; j < n; j++) { const d = features[j] - f[j]; s += d * d; }
+    if (filled === kk && s >= knnDist[kk - 1]) continue;
+    let pos = filled < kk ? filled : kk - 1;
+    while (pos > 0 && knnDist[pos - 1] > s) {
+      knnDist[pos] = knnDist[pos - 1];
+      knnIdx[pos] = knnIdx[pos - 1];
+      pos--;
+    }
+    knnDist[pos] = s;
+    knnIdx[pos] = i;
+    if (filled < kk) filled++;
+  }
 
-  const scores = Object.fromEntries(CLASS_KEYS.map(k2 => [k2, 0]));
+  const scores = zeroScores();
   let total = 0;
-  for (const n of top) {
-    const w = 1 / Math.pow(n.d + 0.12, 2); // 距离越近权重越大
-    scores[n.s.label] += w;
+  for (let t = 0; t < filled; t++) {
+    const w = 1 / Math.pow(Math.sqrt(knnDist[t]) + 0.12, 2); // 距离越近权重越大
+    scores[S[knnIdx[t]].label] += w;
     total += w;
   }
-  for (const k2 of CLASS_KEYS) scores[k2] /= (total || 1);
-
-  let best = CLASS_KEYS[0], bestScore = 0;
-  for (const k2 of CLASS_KEYS) if (scores[k2] > bestScore) { bestScore = scores[k2]; best = k2; }
-  const sorted = Object.values(scores).sort((a, b) => b - a);
-  return { label: best, confidence: bestScore, margin: (sorted[0] || 0) - (sorted[1] || 0), scores };
+  for (const key of CLASS_KEYS) scores[key] /= (total || 1);
+  return summarizeScores(scores);
 }
 
 /* ============================================================
@@ -188,39 +224,49 @@ function randW(rows, cols) {
 function zeros(rows, cols) { return Array.from({ length: rows }, () => new Array(cols).fill(0)); }
 
 let nn = null;
-export function hasNN() { return !!nn; }
 
+const NN_H1 = 24, NN_H2 = 12;
 function freshNN() {
-  const H1 = 24, H2 = 12, C = CLASS_KEYS.length;
+  const H1 = NN_H1, H2 = NN_H2, C = CLASS_KEYS.length;
   return {
     W1: randW(FEAT_DIM, H1), b1: new Array(H1).fill(0),
     W2: randW(H1, H2),     b2: new Array(H2).fill(0),
     W3: randW(H2, C),      b3: new Array(C).fill(0),
   };
 }
+// 前向传播复用同一组中间缓冲：调用方在下次 nnForward 之前消费完返回值即可
+// （trainNN 中每个样本前向→反传后才进入下一样本；predictNN 同理）
+const nnH1 = new Float64Array(NN_H1);
+const nnH2 = new Float64Array(NN_H2);
+let nnLogits = new Float64Array(CLASS_KEYS.length);
+let nnProbs = new Float64Array(CLASS_KEYS.length);
+
 function nnForward(net, x) {
-  const relu = v => v > 0 ? v : 0;
-  const h1 = new Array(net.b1.length), h2 = new Array(net.b2.length);
-  for (let j = 0; j < net.b1.length; j++) {
-    let s = net.b1[j];
-    for (let i = 0; i < x.length; i++) s += x[i] * net.W1[i][j];
-    h1[j] = relu(s);
+  const { W1, b1, W2, b2, W3, b3 } = net;
+  for (let j = 0; j < b1.length; j++) {
+    let s = b1[j];
+    for (let i = 0; i < x.length; i++) s += x[i] * W1[i][j];
+    nnH1[j] = s > 0 ? s : 0;
   }
-  for (let j = 0; j < net.b2.length; j++) {
-    let s = net.b2[j];
-    for (let i = 0; i < h1.length; i++) s += h1[i] * net.W2[i][j];
-    h2[j] = relu(s);
+  for (let j = 0; j < b2.length; j++) {
+    let s = b2[j];
+    for (let i = 0; i < b1.length; i++) s += nnH1[i] * W2[i][j];
+    nnH2[j] = s > 0 ? s : 0;
   }
-  const logits = new Array(net.b3.length);
-  for (let j = 0; j < net.b3.length; j++) {
-    let s = net.b3[j];
-    for (let i = 0; i < h2.length; i++) s += h2[i] * net.W3[i][j];
-    logits[j] = s;
+  const C = b3.length;
+  if (nnLogits.length !== C) { nnLogits = new Float64Array(C); nnProbs = new Float64Array(C); }
+  let mx = -Infinity;
+  for (let j = 0; j < C; j++) {
+    let s = b3[j];
+    for (let i = 0; i < b2.length; i++) s += nnH2[i] * W3[i][j];
+    nnLogits[j] = s;
+    if (s > mx) mx = s;
   }
-  const mx = Math.max(...logits);
-  const ex = logits.map(v => Math.exp(v - mx));
-  const sum = ex.reduce((a, b) => a + b, 0) || 1;
-  return { h1, h2, probs: ex.map(v => v / sum) };
+  let sum = 0;
+  for (let j = 0; j < C; j++) { const e = Math.exp(nnLogits[j] - mx); nnProbs[j] = e; sum += e; }
+  sum = sum || 1;
+  for (let j = 0; j < C; j++) nnProbs[j] /= sum;
+  return { h1: nnH1, h2: nnH2, probs: nnProbs };
 }
 
 /** 训练神经网络，返回 promise（分批让出主线程，不卡 UI） */
@@ -287,11 +333,9 @@ export async function trainNN(onProgress) {
 function predictNN(features) {
   if (!nn || !features) return null;
   const { probs } = nnForward(nn, features);
-  const scores = Object.fromEntries(CLASS_KEYS.map((k, i) => [k, probs[i]]));
-  let best = CLASS_KEYS[0], bestScore = 0;
-  for (const k of CLASS_KEYS) if (scores[k] > bestScore) { bestScore = scores[k]; best = k; }
-  const sorted = Object.values(scores).sort((a, b) => b - a);
-  return { label: best, confidence: bestScore, margin: sorted[0] - sorted[1], scores };
+  const scores = zeroScores();
+  for (let i = 0; i < CLASS_KEYS.length; i++) scores[CLASS_KEYS[i]] = probs[i];
+  return summarizeScores(scores);
 }
 function saveNN() { try { localStorage.setItem(LS_NN, JSON.stringify(nn)); } catch (e) {} }
 function loadNN() {
@@ -326,15 +370,16 @@ const TAKEOVER_HOLD_MS = 260; // 过渡帧保持时长：这段时间内即使�
 export function recognize(landmarks) {
   lastFeatures = extractFeatures(landmarks);
   if (!lastFeatures) {
-    lastPrediction = null; gesture.mlLabel = ""; gesture.mlConfidence = 0;
+    lastPrediction = null;
     mlOkPrev = false;
     return null;
   }
+  // 只有「ML 接管」开启或训练面板可见时，预测结果才会被消费；
+  // 否则跳过分类器（k-NN 样本多时这是每帧最贵的一步）。
+  const needPred = config.takeover || !!(ui && !ui.wrap.classList.contains("is-hidden"));
+  if (!needPred) { lastPrediction = null; return null; }
   const pred = config.engine === "nn" && nn ? predictNN(lastFeatures) : predictKNN(lastFeatures);
   lastPrediction = pred;
-  gesture.mlLabel = pred ? pred.label : "";
-  gesture.mlConfidence = pred ? pred.confidence : 0;
-  gesture.mlPrediction = pred;
   return pred;
 }
 
@@ -345,20 +390,17 @@ export function resetRecognition() {
   mlOkPrev = false;
   takeoverHold = "";
   takeoverHoldAt = 0;
-  gesture.mlLabel = "";
-  gesture.mlConfidence = 0;
-  gesture.mlPrediction = null;
 }
 
+const className = (key) => CLASSES.find(c => c.key === key)?.name || key;
+
 /** 把当前帧存入指定类别（更正 / 采集） */
-export function capture(label, features) {
-  const f = features || lastFeatures;
+export function capture(label) {
+  const f = lastFeatures;
   if (!f) return { ok: false, msg: "画面里还没有手" };
   const ok = dataset.add(f, label);
-  return ok ? { ok: true, msg: `已记住「${CLASSES.find(c => c.key === label)?.name || label}」· 共 ${dataset.size} 条` } : { ok: false, msg: "保存失败" };
+  return ok ? { ok: true, msg: `已记住「${className(label)}」· 共 ${dataset.size} 条` } : { ok: false, msg: "保存失败" };
 }
-export function getLastPrediction() { return lastPrediction; }
-export function getLastFeatures() { return lastFeatures; }
 
 /* ============================================================
    六、ML 接管：用预测覆盖规则判定（只覆盖离散姿态，旋转/缩放仍用规则）
@@ -380,8 +422,8 @@ export function applyTakeover() {
   if (conf >= TAKEOVER_CONF) {
     // 置信度够：确认为当前类别，刷新保持时间戳
     L = lastPrediction.label;
-    if (L === takeoverHold) takeoverHoldAt = t;
-    else { takeoverHold = L; takeoverHoldAt = t; }
+    takeoverHold = L;
+    takeoverHoldAt = t;
   } else if (takeoverHold && t - takeoverHoldAt < TAKEOVER_HOLD_MS) {
     // 过渡帧（换手势途中置信度短暂掉下去）：沿用上次类别，避免闪回规则层造成卡顿
     L = takeoverHold;
@@ -410,7 +452,6 @@ export function applyTakeover() {
    七、UI：训练面板 + 实时 HUD（动态注入，零侵入现有 DOM）
    ============================================================ */
 let ui = null;
-let onCountsChanged = null;
 
 /** 同步「纯预览」按钮的显示（模块级，供 P 键 / 顶栏 / 内部切换共用） */
 function syncPreviewBtn() {
@@ -589,10 +630,8 @@ export function initTrainer() {
     bus.emit("ui:reset-gesture");   // 通知 app.js 清规则层迟滞状态
     setStatus("已重置识别状态，请重新摆手势");
   });
-  syncPreviewBtn();
   ui.preview.addEventListener("click", () => {
-    const on = togglePreviewMode();
-    syncPreviewBtn();
+    const on = togglePreviewMode();   // setPreviewMode 内部已同步按钮文字/状态
     setStatus(on ? "净屏观赏：所有提示已隐藏，树仍随手而动" : "已退出净屏观赏");
   });
 
@@ -635,8 +674,6 @@ function refreshCounts() {
     el.querySelector(".trainer__class-count").textContent = c[k];
     el.classList.toggle("is-active", config.captureLabel === k);
   }
-  if (onCountsChanged) onCountsChanged(c);
-  // 连续采集时，把当前类别高亮
 }
 
 let lastHudAt = 0;
@@ -722,4 +759,3 @@ function syncCinemaBtn() {
   btn.setAttribute("aria-pressed", String(on));
 }
 export function togglePreviewMode() { return setPreviewMode(!config.previewMode); }
-export function isPreviewMode() { return !!config.previewMode; }

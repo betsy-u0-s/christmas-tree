@@ -4,24 +4,21 @@
 // ============================================================
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-import { gesture, photos, bus, nextPhotoId } from "./store.js";
+import { gesture, photos, bus, nextPhotoId, clamp, lerp, smoothstep } from "./store.js";
 
 console.log("✅ main.js loaded (螺旋发光粒子版)");
 
-export let scene, camera, renderer, controls;
+let scene, camera, renderer, controls;
 
 let booted = false;
 let clock;
+let elapsedTime = 0;   // 场景累计时间（只读一次 clock.getDelta()，避免每帧重复采样）
 let treeRoot;
 let treePoints, treeUniforms;
 let ringGroup;
 let heartGroup, heartLight, heartGlow;
 let photoObjects = [];
 
-const _v = new THREE.Vector3();
-const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
-const lerp = (a, b, t) => a + (b - a) * t;
-const smoothstep = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const rand = (a, b) => a + Math.random() * (b - a);
 
 /* ============================================================
@@ -95,23 +92,6 @@ function drawCover(ctx, img, x, y, w, h) {
   else { sw = img.width; sh = sw / br; sx = 0; sy = (img.height - sh) / 2; }
   ctx.drawImage(img, sx, sy, sw, sh, x, y, w, h);
 }
-function demoDataURL(title, sub, c1, c2) {
-  const c = document.createElement("canvas"); c.width = 512; c.height = 640;
-  const ctx = c.getContext("2d");
-  const g = ctx.createLinearGradient(0, 0, 512, 640);
-  g.addColorStop(0, c1); g.addColorStop(1, c2);
-  ctx.fillStyle = g; ctx.fillRect(0, 0, 512, 640);
-  for (let i = 0; i < 90; i++) {
-    ctx.fillStyle = "rgba(255,255,255,0.9)";
-    ctx.globalAlpha = Math.random() * 0.7 + 0.2;
-    ctx.beginPath(); ctx.arc(Math.random() * 512, Math.random() * 640, Math.random() * 1.8 + 0.4, 0, Math.PI * 2); ctx.fill();
-  }
-  ctx.globalAlpha = 1; ctx.textAlign = "center";
-  ctx.fillStyle = "rgba(255,244,218,0.96)"; ctx.font = '300 62px "Songti SC","SimSun",serif'; ctx.fillText(title, 256, 330);
-  ctx.fillStyle = "rgba(255,244,218,0.72)"; ctx.font = '300 24px "Songti SC","SimSun",serif'; ctx.fillText(sub, 256, 380);
-  return c.toDataURL("image/jpeg", 0.9);
-}
-
 /* ============================================================
    二、树的形态：螺旋丝带 + 层叠环
    ============================================================ */
@@ -136,7 +116,7 @@ function scatterPoint() {
 }
 
 /** 生成螺旋 + 层叠混合的树形坐标 */
-function spiralTreePoint(i, total) {
+function spiralTreePoint(i) {
   const rnd = Math.random();
   const t = Math.pow(Math.random(), 0.72);          // 底部更密
   const baseR = coneRadius(t);
@@ -213,18 +193,21 @@ const FRAG = `
   }
 `;
 
+// 深玫红 → 亮粉 → 柔粉白 → 樱花粉 → 粉白高光，五段粉色系通透渐变（顶部更饱满梦幻）
+// 常量与临时色提到模块级：建树时调用 28000 次，避免每次 new 6 个 Color 对象
+const TREE_DEEP = new THREE.Color(0xc2187a);
+const TREE_COLD = new THREE.Color(0xff5ca8);
+const TREE_WHITE = new THREE.Color(0xffc4de);
+const TREE_WARM = new THREE.Color(0xff8ec5);
+const TREE_GOLD = new THREE.Color(0xffe6ee);
+const _treeColor = new THREE.Color();
+
 function treeColor(t) {
-  // 深冰蓝 → 冰蓝 → 银白 → 暖粉 → 粉金，五段通透渐变（顶部更饱满梦幻）
-  const deep = new THREE.Color(0x3d8fd6);
-  const cold = new THREE.Color(0x8fd8ff);
-  const white = new THREE.Color(0xf6faff);
-  const warm = new THREE.Color(0xffc4e0);
-  const gold = new THREE.Color(0xffe0c0);
-  const c = new THREE.Color();
-  if (t < 0.28) c.copy(deep).lerp(cold, smoothstep(0, 0.28, t));
-  else if (t < 0.55) c.copy(cold).lerp(white, smoothstep(0.28, 0.55, t));
-  else if (t < 0.82) c.copy(white).lerp(warm, smoothstep(0.55, 0.82, t));
-  else c.copy(warm).lerp(gold, smoothstep(0.82, 1, t));
+  const c = _treeColor;
+  if (t < 0.28) c.copy(TREE_DEEP).lerp(TREE_COLD, smoothstep(0, 0.28, t));
+  else if (t < 0.55) c.copy(TREE_COLD).lerp(TREE_WHITE, smoothstep(0.28, 0.55, t));
+  else if (t < 0.82) c.copy(TREE_WHITE).lerp(TREE_WARM, smoothstep(0.55, 0.82, t));
+  else c.copy(TREE_WARM).lerp(TREE_GOLD, smoothstep(0.82, 1, t));
   c.offsetHSL(rand(-0.012, 0.012), rand(-0.035, 0.035), rand(-0.05, 0.07));
   return c;
 }
@@ -238,11 +221,11 @@ function buildTreeParticles() {
   const phases = new Float32Array(PARTICLE_COUNT);
 
   for (let i = 0; i < PARTICLE_COUNT; i++) {
-    const tp = spiralTreePoint(i, PARTICLE_COUNT);
+    const tp = spiralTreePoint(i);
     const sc = scatterPoint();
     tree[i * 3] = tp.x; tree[i * 3 + 1] = tp.y; tree[i * 3 + 2] = tp.z;
     scatter[i * 3] = sc.x; scatter[i * 3 + 1] = sc.y; scatter[i * 3 + 2] = sc.z;
-    const c = treeColor(tp.t ?? clamp((tp.y - TREE_BOTTOM) / TREE_H));
+    const c = treeColor(tp.t);
     colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
     // 大小分层：多数细密星点 + 少量较大亮点，制造闪烁层次
     sizes[i] = Math.random() < 0.08 ? rand(2.2, 3.4) : rand(0.7, 1.7);
@@ -279,7 +262,7 @@ function buildTreeParticles() {
 function buildGroundRings() {
   ringGroup = new THREE.Group();
   const radii = [2.6, 3.4, 4.3, 5.4];
-  const glowTex = radialTexture("rgba(255,255,255,0.95)", "rgba(150,210,255,0.35)", "rgba(120,170,255,0)");
+  const glowTex = radialTexture("rgba(255,255,255,0.95)", "rgba(255,160,210,0.35)", "rgba(255,120,180,0)");
   radii.forEach((radius, ri) => {
     const count = 900 + ri * 250;
     const pos = new Float32Array(count * 3);
@@ -295,7 +278,7 @@ function buildGroundRings() {
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
     geo.setAttribute("aSize", new THREE.BufferAttribute(sizes, 1));
-    const ringColors = [0xbfe6ff, 0xffd9e8, 0x9ed4ff, 0xffc9de];
+    const ringColors = [0xff8ec5, 0xffd0e4, 0xff6fb5, 0xffc0dc];
     const mat = new THREE.PointsMaterial({
       color: ringColors[ri % ringColors.length],
       size: 0.16, map: glowTex, transparent: true, opacity: 0.7,
@@ -352,13 +335,13 @@ function buildTopHeart() {
 function buildStars() {
   const N = 1600;
   const pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
-  const warm = new THREE.Color(0xffd9b8), cool = new THREE.Color(0xbfe0ff), white = new THREE.Color(0xffffff);
+  const warm = new THREE.Color(0xffd0e4), cool = new THREE.Color(0xff9ecb), white = new THREE.Color(0xffffff);
   for (let i = 0; i < N; i++) {
     const r = rand(35, 100), th = Math.random() * Math.PI * 2, ph = Math.acos(2 * Math.random() - 1);
     pos[i * 3] = Math.sin(ph) * Math.cos(th) * r;
     pos[i * 3 + 1] = Math.cos(ph) * r;
     pos[i * 3 + 2] = Math.sin(ph) * Math.sin(th) * r;
-    // 冷暖色层次：多数冷白，少量暖金与淡蓝
+    // 粉色系层次：多数纯白，少量柔粉与浅玫粉
     const roll = Math.random();
     const base = roll < 0.12 ? warm : roll < 0.3 ? cool : white;
     const w = rand(0.35, 1);
@@ -390,8 +373,14 @@ const ENTRANCES = [
   (p) => ({ s: smoothstep(0, 1, p) * (1 + Math.sin(p * Math.PI * 3) * 0.06), ry: 0, rz: (1 - p) * 0.5, y: (1 - p) * -3.5, o: smoothstep(0, 0.45, p) }),
 ];
 
+// 照片光晕贴图所有照片共用一张，避免每张照片重复生成 canvas 与 GPU 纹理
+let photoGlowTex = null;
+function getPhotoGlowTex() {
+  return photoGlowTex || (photoGlowTex = radialTexture("rgba(255,240,220,0.9)", "rgba(255,200,150,0.35)", "rgba(255,170,110,0)"));
+}
+
 function createPhotoObject(rec) {
-  const glowTex = radialTexture("rgba(255,240,220,0.9)", "rgba(255,200,150,0.35)", "rgba(255,170,110,0)");
+  const glowTex = getPhotoGlowTex();
   const tex = frameTexture(rec.src, rec.caption);
   const group = new THREE.Group();
   const plane = new THREE.Mesh(
@@ -416,7 +405,7 @@ function createPhotoObject(rec) {
     sx: sc.x, sy: sc.y, sz: sc.z,
     baseRotY: rand(-0.3, 0.3), phase: rand(0, 6.28),
     style: rec.id % ENTRANCES.length,
-    enterStart: clock ? clock.getElapsedTime() : 0,
+    enterStart: elapsedTime,
     enterDur: rand(0.85, 1.35),
     highlight: 0, highlightTarget: 0,
   };
@@ -440,34 +429,16 @@ export function removePhoto(id) {
     const o = photoObjects[oi];
     treeRoot.remove(o.group);
     o.plane.geometry.dispose(); o.plane.material.dispose();
-    o.halo.geometry.dispose(); o.halo.material.map?.dispose(); o.halo.material.dispose();
+    // 光晕贴图是共享的（getPhotoGlowTex），这里只释放几何体与材质，不 dispose 共享纹理
+    o.halo.geometry.dispose(); o.halo.material.dispose();
     o.tex.dispose();
     photoObjects.splice(oi, 1);
   }
   bus.emit("photo:removed", id);
 }
-export function getScreenPhotos() {
-  if (!booted) return [];
-  treeRoot.updateMatrixWorld(true);
-  const W = window.innerWidth, H = window.innerHeight;
-  return photoObjects.map(o => {
-    _v.copy(o.group.position); treeRoot.localToWorld(_v);
-    const ndc = _v.clone().project(camera);
-    return {
-      id: o.id,
-      x: (ndc.x * 0.5 + 0.5) * W, y: (-ndc.y * 0.5 + 0.5) * H,
-      nx: ndc.x * 0.5 + 0.5, ny: -ndc.y * 0.5 + 0.5,
-      visible: ndc.z < 1,
-    };
-  }).filter(p => p.visible);
-}
 export function highlightPhoto(id, on) {
   const o = photoObjects.find(x => x.id === id);
   if (o) o.highlightTarget = on ? 1 : 0;
-}
-export function pulsePhoto(id) {
-  const o = photoObjects.find(x => x.id === id);
-  if (o) o.highlightTarget = 1;
 }
 
 /* ============================================================
@@ -507,7 +478,8 @@ function updatePhotos(time, fade = 1) {
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), 0.05);
-  const time = clock.getElapsedTime();
+  elapsedTime += dt;                 // 只读一次时钟：getElapsedTime() 内部会再调一次 getDelta()
+  const time = elapsedTime;
 
   // 手势 → 形态
   let target = smoothstep(0.16, 0.82, gesture.openness);
@@ -570,8 +542,8 @@ export function bootScene() {
   renderer.toneMappingExposure = 1.15;
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x030a10);
-  scene.fog = new THREE.FogExp2(0x030a10, 0.006);
+  scene.background = new THREE.Color(0x12060f);
+  scene.fog = new THREE.FogExp2(0x12060f, 0.006);
 
   camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 400);
   camera.position.set(0, 1.2, 19);
@@ -603,10 +575,9 @@ export function bootScene() {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    if (treeUniforms) treeUniforms.uDpr.value = Math.min(window.devicePixelRatio || 1, 2);
+    treeUniforms.uDpr.value = Math.min(window.devicePixelRatio || 1, 2);
   });
 
   animate();
-  bus.emit("scene:ready");
   console.log("✅ 螺旋发光粒子场景就绪");
 }

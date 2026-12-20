@@ -41,3 +41,6 @@ npm-debug.log*
 # ===== 训练数据备份（含个人手势样本，默认不提交） =====
 *xmas-gesture*.json
 *gesture-data*.json
+
+# ===== 本地工具配置 =====
+.claude/
