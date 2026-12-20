@@ -113,6 +113,12 @@ const SPIN_GLITCH_ANGLE = 0.6; // 单帧角度跳变超过它（约 34°）视�
 const SPIN_WINDOW_MS = 120;    // 速度估计窗口（约 4 帧@30fps，兼顾抗噪与跟手）
 const SPIN_MIN_SPAN_MS = 40;   // 窗口内至少要有这么长跨度才估计速度
 const SPIN_SMOOTH_RATE = 18;   // 输出角速度平滑速率（越大越跟手）
+// 手势连续量的平滑速率（1/s，按时间指数平滑，帧率变化时手感一致）
+const SMOOTH_OPEN_RATE = 13;       // 有手时：张合度跟随速度（原每帧 0.32@30fps ≈ 11.6）
+const SMOOTH_SCALE_RATE = 6.5;     // 有手时：缩放跟随速度（原每帧 0.18@30fps ≈ 5.95）
+const SMOOTH_IDLE_OPEN_RATE = 6.5; // 无手时：张合度/旋转回正速度（原每帧 0.2@30fps ≈ 6.7）
+const SMOOTH_IDLE_SCALE_RATE = 4.8;// 无手时：缩放回到 1 的速度（原每帧 0.15@30fps ≈ 4.9）
+let gestureLastT = 0;          // 上一帧手势更新的时间戳（用于按时间平滑）
 let okPrev = false;          // 上一帧 OK 状态，用于边沿触发
 let okCooldownUntil = 0;     // OK 触发冷却
 let currentLandmarks = [];  // 当前帧手部关键点，供全屏追踪可视化使用
@@ -458,15 +464,20 @@ function classifyHand(lm, handIdx) {
 }
 
 function updateGesture(results) {
+  const tFrame = now();
+  // 按实际帧间隔做指数平滑：摄像头掉帧（如 30→15fps）时阻尼手感不变
+  const gDt = gestureLastT ? clamp((tFrame - gestureLastT) / 1000, 1 / 120, 0.1) : 1 / 30;
+  gestureLastT = tFrame;
   const list = results.landmarks || [];
   currentLandmarks = list;
   gesture.handCount = list.length;
   gesture.handPresent = list.length > 0;
 
   if (list.length === 0) {
-    smoothOpenness += (0 - smoothOpenness) * 0.2;
-    smoothScale += (1 - smoothScale) * 0.15;
-    smoothSpin += (0 - smoothSpin) * 0.2;
+    const kIdle = 1 - Math.exp(-gDt * SMOOTH_IDLE_OPEN_RATE);
+    smoothOpenness += (0 - smoothOpenness) * kIdle;
+    smoothScale += (1 - smoothScale) * (1 - Math.exp(-gDt * SMOOTH_IDLE_SCALE_RATE));
+    smoothSpin += (0 - smoothSpin) * kIdle;
     gesture.openness = smoothOpenness;
     gesture.pinch = false;
     gesture.point = false;
@@ -494,9 +505,9 @@ function updateGesture(results) {
   const hs = list.map((lm, i) => classifyHand(lm, i));
   for (let i = hs.length; i < 2; i++) { pinchStates[i] = false; pointStates[i] = false; okStates[i] = false; okStart[i] = 0; }
 
-  // 平滑张合度与缩放，消除识别抖动
+  // 平滑张合度与缩放，消除识别抖动（按时间平滑，跟手又不受帧率影响）
   const rawOpenness = hs.reduce((s, h) => s + h.openness, 0) / hs.length;
-  smoothOpenness += (rawOpenness - smoothOpenness) * 0.32;
+  smoothOpenness += (rawOpenness - smoothOpenness) * (1 - Math.exp(-gDt * SMOOTH_OPEN_RATE));
   gesture.openness = smoothOpenness;
   const okNow = hs.some(h => h.ok);
   gesture.pinch = hs.some(h => h.pinch) && !okNow;
@@ -598,7 +609,7 @@ function updateGesture(results) {
   } else {
     rawScale = 0.82 + 0.36 * gesture.openness;
   }
-  smoothScale += (rawScale - smoothScale) * 0.18;
+  smoothScale += (rawScale - smoothScale) * (1 - Math.exp(-gDt * SMOOTH_SCALE_RATE));
   gesture.scale = smoothScale;
 
   // 手掌运动路径
@@ -830,6 +841,7 @@ let dockItems = null;
 let hudLastMode = null;
 let hudLastHands = -1;
 let hudLastPresent = null;
+let hudLastMeter = -1;
 
 function updateHUD() {
   const mode = gesture.mode;
@@ -840,12 +852,21 @@ function updateHUD() {
     const label = HUD_LABELS[mode] || HUD_FALLBACK;
     els.gestureTitle.textContent = label[0];
     els.gestureSub.textContent = label[1];
-    if (!liveMeter) els.gestureMeter.style.transform = `scaleX(${clamp(label[2], 0.08, 1)})`;
+    if (!liveMeter) {
+      const v = clamp(label[2], 0.08, 1);
+      hudLastMeter = v;
+      els.gestureMeter.style.transform = `scaleX(${v})`;
+    }
     if (!dockItems) dockItems = [...els.gestureDock.querySelectorAll(".gesture-item")];
     for (const item of dockItems) item.classList.toggle("is-active", item.dataset.gesture === mode);
   }
   if (liveMeter) {
-    els.gestureMeter.style.transform = `scaleX(${clamp(mode === "fist" ? 1 - gesture.openness : gesture.openness, 0.08, 1)})`;
+    // 进度条变化很小时不写 DOM，减少每帧样式重算
+    const v = clamp(mode === "fist" ? 1 - gesture.openness : gesture.openness, 0.08, 1);
+    if (Math.abs(v - hudLastMeter) > 0.004) {
+      hudLastMeter = v;
+      els.gestureMeter.style.transform = `scaleX(${v.toFixed(3)})`;
+    }
   }
   if (gesture.handCount !== hudLastHands) {
     hudLastHands = gesture.handCount;
@@ -1213,7 +1234,7 @@ async function startCamera() {
     let s;
     try {
       s = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
         audio: false,
       });
       stream = s;

@@ -242,7 +242,7 @@ function buildTreeParticles() {
   treeUniforms = {
     uSpread: { value: 0 },
     uTime: { value: 0 },
-    uDpr: { value: Math.min(window.devicePixelRatio || 1, 2) },
+    uDpr: { value: displayDpr() },
     uFade: { value: 1 },
   };
   const mat = new THREE.ShaderMaterial({
@@ -449,7 +449,15 @@ let scaleCur = 1;
 let spinCur = 0;   // 手掌旋转驱动的角速度
 let fadeCur = 1;   // 整体淡出：1=完整显示，≈0=隐去（OK文案时）
 
-function updatePhotos(time, fade = 1) {
+// 视觉平滑参数（1/s）：越大越跟手，越小越柔和
+const SPREAD_RATE = 5.0;           // 聚散跟随
+const SCALE_RATE = 6.0;            // 整体缩放跟随
+const FADE_HIDE_RATE = 4.5;        // OK 文案出现时粒子隐去
+const FADE_SHOW_RATE = 3.2;        // 文案收起后粒子恢复
+const PHOTO_HIGHLIGHT_RATE = 4.0;  // 照片高亮过渡
+
+function updatePhotos(time, fade, dt) {
+  const hiK = 1 - Math.exp(-dt * PHOTO_HIGHLIGHT_RATE);
   for (const o of photoObjects) {
     let s = 1, ry = 0, rz = 0, oy = 0, opa = 1;
     if (o.enterStart >= 0) {
@@ -458,7 +466,7 @@ function updatePhotos(time, fade = 1) {
       s = st.s; ry = st.ry; rz = st.rz; oy = st.y; opa = st.o;
       if (p >= 1) o.enterStart = -1;
     }
-    o.highlight += (o.highlightTarget - o.highlight) * 0.12;
+    o.highlight += (o.highlightTarget - o.highlight) * hiK;
     const k = clamp(spreadCur, 0, 1);
     const bob = Math.sin(time * 0.9 + o.phase) * 0.12;
     o.group.position.set(
@@ -477,7 +485,9 @@ function updatePhotos(time, fade = 1) {
 
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const rawDt = clock.getDelta();
+  const dt = Math.min(rawDt, 0.05);
+  sampleFrameTime(rawDt);
   elapsedTime += dt;                 // 只读一次时钟：getElapsedTime() 内部会再调一次 getDelta()
   const time = elapsedTime;
 
@@ -486,15 +496,15 @@ function animate() {
   if (!gesture.handPresent) target = 0;
   if (gesture.pinch) target = Math.max(target, 0.9);   // 捏合：保持散开
   if (gesture.ok) target = 1;                          // OK：粒子彻底四散
-  spreadCur += (target - spreadCur) * (1 - Math.exp(-dt * 4.2));
+  spreadCur += (target - spreadCur) * (1 - Math.exp(-dt * SPREAD_RATE));
 
   // 整体淡出：OK 文案展示期间粒子几乎隐去，让文案成为绝对主角
   let fadeTarget = 1;
   if (gesture.wishActive) fadeTarget = 0.06;          // 文案：粒子隐去
-  fadeCur += (fadeTarget - fadeCur) * (1 - Math.exp(-dt * (gesture.wishActive ? 4.5 : 3.2)));
+  fadeCur += (fadeTarget - fadeCur) * (1 - Math.exp(-dt * (gesture.wishActive ? FADE_HIDE_RATE : FADE_SHOW_RATE)));
 
   const sTarget = gesture.handPresent ? clamp(gesture.scale, 0.55, 1.75) : 1;
-  scaleCur += (sTarget - scaleCur) * (1 - Math.exp(-dt * 4));
+  scaleCur += (sTarget - scaleCur) * (1 - Math.exp(-dt * SCALE_RATE));
   treeRoot.scale.setScalar(scaleCur);
 
   // 旋转：基础缓慢旋转 + 手掌顺逆时针控制；OK 四散时轻微加速，营造绽放感。
@@ -515,10 +525,10 @@ function animate() {
   treeUniforms.uFade.value = fadeCur;
 
   // 光环随散开淡入并反向缓慢旋转（跟随整体淡出）
-  ringGroup.children.forEach(r => {
+  for (const r of ringGroup.children) {
     r.rotation.y += dt * r.userData.speed * (1 + spreadCur);
     r.material.opacity = (0.35 + spreadCur * 0.4) * fadeCur;
-  });
+  }
 
   // 心形呼吸（跟随整体淡出）
   const pulse = 0.85 + 0.15 * Math.sin(time * 2.1);
@@ -527,7 +537,7 @@ function animate() {
   heartGlow.scale.setScalar(3.0 + pulse * 0.5);
   heartGroup.rotation.z = Math.sin(time * 0.5) * 0.06;
 
-  updatePhotos(time, fadeCur);
+  updatePhotos(time, fadeCur, dt);
   controls.update();
   renderer.render(scene, camera);
 }
@@ -535,13 +545,54 @@ function animate() {
 /* ============================================================
    六、启动
    ============================================================ */
+/* ---- 自适应渲染分辨率：帧率吃紧时自动降一档内部分辨率，优先保证流畅 ---- */
+const DPR_MAX = 2;
+const QUALITY_STEPS = [1, 0.85, 0.7];   // 内部渲染倍率档位（越小越省 GPU）
+let baseDpr = 1;
+let qualityIdx = 0;
+let ftSum = 0, ftCount = 0, qualityHold = 0;
+
+/** 当前实际使用的像素比（保证点精灵大小与屏幕视觉一致） */
+function displayDpr() {
+  return Math.max(0.75, baseDpr * (QUALITY_STEPS[qualityIdx] ?? 1));
+}
+
+function applyRenderScale() {
+  if (!renderer) return;
+  const dpr = displayDpr();
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(window.innerWidth, window.innerHeight, false);
+  if (treeUniforms) treeUniforms.uDpr.value = dpr;
+}
+
+/** 主循环每帧调用：按约 0.8s 窗口统计平均帧间隔，带滞回地升降档 */
+function sampleFrameTime(rawDt) {
+  if (!(rawDt > 0) || rawDt > 0.1) { ftSum = 0; ftCount = 0; return; } // 切后台/暂停的长帧不计入
+  ftSum += rawDt; ftCount++;
+  if (ftSum < 0.8) return;
+  const avg = ftSum / ftCount;
+  ftSum = 0; ftCount = 0;
+  if (qualityHold > 0) { qualityHold--; return; }
+  if (avg > 1 / 28 && qualityIdx < QUALITY_STEPS.length - 1) {
+    qualityIdx++; applyRenderScale(); qualityHold = 2;   // 持续低于约 28fps：降一档
+  } else if (avg < 1 / 55 && qualityIdx > 0) {
+    qualityIdx--; applyRenderScale(); qualityHold = 2;   // 恢复到约 55fps 以上：提回一档
+  }
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => { ftSum = 0; ftCount = 0; });
+}
+
 export function bootScene() {
   if (booted) return;
   booted = true;
 
   const canvas = document.getElementById("scene-canvas");
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  baseDpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+  qualityIdx = 0;
+  ftSum = 0; ftCount = 0; qualityHold = 0;
+  renderer.setPixelRatio(displayDpr());
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -580,8 +631,8 @@ export function bootScene() {
   window.addEventListener("resize", () => {
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight, false);
-    treeUniforms.uDpr.value = Math.min(window.devicePixelRatio || 1, 2);
+    baseDpr = Math.min(window.devicePixelRatio || 1, DPR_MAX);
+    applyRenderScale();
   });
 
   animate();
