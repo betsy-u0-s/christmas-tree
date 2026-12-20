@@ -103,6 +103,14 @@ let smoothScale = 1;
 let lastPalmAngle = null;
 let lastPalmAngleTime = 0;
 let smoothSpin = 0;
+let spinRate = 0;              // 平滑后的手掌原始角速度（rad/s，用于迟滞判定）
+let spinOn = false;            // 旋掌迟滞状态：起转后降低门槛，避免临界闪烁
+let spinHandIdx = -1;          // 上一帧用于测量旋掌的手，换手时重置角度基准
+const SPIN_GAIN = 1.7;         // 对称增益（两个方向一致）
+const SPIN_MAX = 3.2;          // 输出角速度上限（rad/s）
+const SPIN_START_RATE = 0.40;  // 起转门槛（rad/s，约 23°/s）：低于它视为抖动
+const SPIN_STOP_RATE = 0.15;   // 停转门槛（rad/s，约 9°/s）
+const SPIN_GLITCH_ANGLE = 0.6; // 单帧角度跳变超过它（约 34°）视为跟踪异常，丢弃该帧
 let okPrev = false;          // 上一帧 OK 状态，用于边沿触发
 let okCooldownUntil = 0;     // OK 触发冷却
 let currentLandmarks = [];  // 当前帧手部关键点，供全屏追踪可视化使用
@@ -126,6 +134,9 @@ function resetRuleState() {
   lastPalmAngleTime = 0;
   smoothSpin = 0;
   smoothOpenness = 0;
+  spinRate = 0;
+  spinOn = false;
+  spinHandIdx = -1;
 }
 
 /**
@@ -423,14 +434,21 @@ function classifyHand(lm, handIdx) {
   // 单用横轴在手腕翻转时角度变化不连续，融合后两个方向都稳定对称。
   const ax = lm[17].x - lm[5].x, ay = lm[17].y - lm[5].y;      // 横轴
   const bx = lm[9].x - lm[0].x, by = lm[9].y - lm[0].y;        // 主轴
-  // 主轴绕横轴的关系：取主轴相对横轴旋转 90° 的朝向，取二者均值
+  // 主轴绕横轴的关系：取主轴相对横轴旋转 90° 的朝向
   const angleH = Math.atan2(ay, ax);
   const angleL = Math.atan2(by, bx) - Math.PI / 2;
-  // 处理角度环绕后求均值
+  // 两个轴都是无向直线：左右手/掌心朝向不同会让两个角度估计正好相差 π，
+  // 先折到 [-π/2, π/2] 对齐到同一方向，再做加权平均，避免权重变化时角度被拉偏。
   let diff = angleL - angleH;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
-  const palmAngle = angleH + diff * 0.5;
+  if (diff > Math.PI / 2) diff -= Math.PI;
+  else if (diff < -Math.PI / 2) diff += Math.PI;
+  // 按两轴投影长度平方加权：手掌侧对镜头时横轴投影变短、噪声大，
+  // 权重自动让给更稳的主轴；正对镜头时两者兼顾。
+  const wH = ax * ax + ay * ay;
+  const wL = bx * bx + by * by;
+  const palmAngle = angleH + diff * (wH / (wH + wL + 1e-9));
 
   return {
     openness, pinch, point, ok, indexBend, indexReach, palmAngle, exts, pinchRatio,
@@ -457,6 +475,9 @@ function updateGesture(results) {
     gesture.ok = false;
     okPrev = false;
     lastPalmAngle = null;
+    spinRate = 0;
+    spinOn = false;
+    spinHandIdx = -1;
     pointStates[0] = pointStates[1] = false;
     pinchStates[0] = pinchStates[1] = false;
     okStates[0] = okStates[1] = false;
@@ -500,40 +521,56 @@ function updateGesture(results) {
   const okHand = hs.find(h => h.ok) || pointer;
 
   // —— 手掌顺/逆时针旋转 → 角速度 ——
-  // 用「手腕(0)→中指根(9)」主轴与「食指根(5)→小指根(17)」横轴的组合角，
-  // 比单用横轴更稳定；逐帧差分（处理 ±π 跨界）后做对称增益与快速平滑。
+  // 角度来自 classifyHand 中「掌宽横轴 + 腕→中指根主轴」的按长度加权融合。
+  // 逐帧差分后先对原始角速度做低通（压关键点抖动、保留慢速稳定旋转），
+  // 再用带迟滞的起转/停转门槛判定，最后镜像、限幅、平滑输出。
   const tNow = now();
+  if (pointerIdx !== spinHandIdx) {
+    // 测量对象换手：丢弃旧角度基准，避免跨手跳变被当成高速旋转
+    spinHandIdx = pointerIdx;
+    lastPalmAngle = null;
+    spinRate = 0;
+    spinOn = false;
+  }
   const pa = pointer.palmAngle;
   let spinActive = false;
-  if (lastPalmAngle !== null && tNow - lastPalmAngleTime < 100) {
+  const dtMs = tNow - lastPalmAngleTime;
+  if (lastPalmAngle !== null && dtMs > 0 && dtMs < 100) {
     let d = pa - lastPalmAngle;
     if (d > Math.PI) d -= Math.PI * 2;
-    if (d < -Math.PI) d += Math.PI * 2;
-    // 角度死区：滤掉手掌静止时的微小抖动（原来 0.005 太小，静止也会让树缓慢自转）
-    if (Math.abs(d) > 0.014) {
-      const dtSec = Math.max((tNow - lastPalmAngleTime) / 1000, 0.016);
-      // 对称增益：两个方向用同样的放大系数，避免左小右大
-      const SPIN_GAIN = 1.7;
-      let rawSpin = clamp((d / dtSec) * SPIN_GAIN, -3.2, 3.2);
-      // 速度级死区：极慢的角度漂移也不算"在转"，进一步稳住静止画面
-      if (Math.abs(rawSpin) < 0.28) rawSpin = 0;
-      // 镜像：屏幕左右翻转，旋转方向反向符合直觉
-      smoothSpin += (-rawSpin - smoothSpin) * 0.5;
-      spinActive = Math.abs(rawSpin) > 0;
+    else if (d < -Math.PI) d += Math.PI * 2;
+    if (Math.abs(d) > SPIN_GLITCH_ANGLE) {
+      spinRate = 0;                    // 单帧角度跳变（跟踪抖动/遮挡）：丢弃，不产生速度尖峰
     } else {
-      smoothSpin *= 0.82; // 停转时更快衰减到静止
+      const dtSec = clamp(dtMs / 1000, 0.016, 0.1);
+      spinRate += (d / dtSec - spinRate) * 0.4;
+      // 迟滞门槛：起转需要较明显的转动，起转后较小速度也保持，临界不闪烁
+      const absRate = Math.abs(spinRate);
+      if (!spinOn) { if (absRate > SPIN_START_RATE) spinOn = true; }
+      else if (absRate < SPIN_STOP_RATE) spinOn = false;
+      if (spinOn) {
+        // 对称增益 + 上限；镜像：屏幕左右翻转，旋转方向反向符合直觉
+        const rawSpin = clamp(spinRate * SPIN_GAIN, -SPIN_MAX, SPIN_MAX);
+        smoothSpin += (-rawSpin - smoothSpin) * 0.5;
+        spinActive = true;
+      }
     }
+  } else if (lastPalmAngle !== null) {
+    spinRate = 0; spinOn = false;      // 超过 100ms 没有新帧（丢帧/手移出再回来）
   }
   // 旋转与「食指主导」手势互斥：
   //   伸食指 / 捏合 / OK 时，掌心角度的变化不该被当成「旋掌」，
   //   避免「明明是伸食指却被识别成向右旋转」。
   const indexLeading = gesture.point || gesture.pinch || gesture.ok;
-  if (indexLeading) { smoothSpin = 0; spinActive = false; }
-  if (!spinActive) smoothSpin *= 0.94;
+  if (indexLeading) { smoothSpin = 0; spinRate = 0; spinOn = false; spinActive = false; }
+  // 停转时按时间常数平滑衰减，不受帧率影响
+  if (!spinActive) {
+    smoothSpin *= dtMs > 0 && dtMs < 200 ? Math.exp(-(dtMs / 1000) * 4.5) : 0.85;
+  }
   lastPalmAngle = pa;
   lastPalmAngleTime = tNow;
   gesture.spin = smoothSpin;
-  gesture.spinActive = Math.abs(smoothSpin) > 0.1 && !indexLeading;
+  gesture.spinActive = spinActive && Math.abs(smoothSpin) > 0.1 && !indexLeading;
   if (!gesture.spinActive) gesture.spin = 0;
 
   // 镜像到用户看到的画面
