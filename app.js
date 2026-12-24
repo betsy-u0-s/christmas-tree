@@ -5,6 +5,7 @@ import { bootScene, addPhoto, removePhoto, highlightPhoto } from "./main.js";
 import { HandLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 import { gesture, photos, bus, clamp, lerp, smoothstep, dist } from "./store.js";
 import { recognize, applyTakeover, updateTrainer, initTrainer, showTrainer, resetRecognition, setPreviewMode, config as learnConfig, angleAt } from "./gesture-learn.js";
+import { BuiltinBgm } from "./bgm-synth.js";
 
 console.log("✅ app.js loaded");
 
@@ -21,6 +22,8 @@ const els = {
   cameraPanel: $("camera-panel"),
   cameraClose: $("camera-close"),
   cameraToggle: $("camera-toggle"),
+  musicBtn: $("music-btn"),
+  bgm: $("bgm"),
   webcam: $("webcam"),
   overlay: $("hand-overlay"),
   handCount: $("hand-count"),
@@ -58,9 +61,6 @@ const els = {
   dedicationInput: $("dedication-input"),
   dedicationCount: $("dedication-count"),
   dedicationPreviewName: $("dedication-preview-name"),
-  wishQuote: $("wish-quote"),
-  wishQuoteText: $("wish-quote-text"),
-  wishQuoteEn: $("wish-quote-en"),
   cinemaBtn: $("cinema-btn"),
   cinemaExit: $("cinema-exit"),
   welcomeCard: $("welcome-card"),
@@ -79,6 +79,7 @@ let overlayCtx = els.overlay.getContext("2d");
 let trailCtx = els.trail.getContext("2d");
 const pinchStates = [false, false];
 const pointStates = [false, false];   // 指向迟滞状态，防止边界抖动
+const extSmooth = [null, null];       // 每只手指伸展度的轻量平滑（手小/离镜头远时关键点抖动更明显）
 const okStates = [false, false];      // OK 迟滞状态
 // 迟滞「宽松保持」的最长时长：超过就强制过期清零。
 // 根因：宽松保持条件让旧手势赖着不走，以前只有「手移出画面」的无手分支才清零，
@@ -88,39 +89,59 @@ const pinchSince = [0, 0];
 const pointSince = [0, 0];
 const okSince = [0, 0];
 const okStart = [0, 0];              // 本只手进入 OK 候选状态的起始时间（用于确认保持时长）
-const OK_CONFIRM_MS = 380;           // OK 必须连续保持多久才确认（防误触）
-const OK_COOLDOWN_MS = 3600;         // 两次 OK 触发文案的最小间隔
+const OK_CONFIRM_MS = 280;           // OK 必须连续保持多久才确认（防误触）
+const OK_COOLDOWN_MS = 2600;         // 两次 OK 触发名字成形的最小间隔
+// 比 V（✌️）→ 换配色（同样带迟滞 + 确认保持，防误触）
+const victoryStates = [false, false], victorySince = [0, 0], victoryStart = [0, 0];
+const VICTORY_CONFIRM_MS = 150;      // 比 V 保持约 0.15s 即触发，尽量跟手
+const COLOR_COOLDOWN_MS = 900;       // 两次换配色之间的最小间隔
 let viewerState = { open: false, id: null, anim: null, capAnim: null, closeAnim: null };
 let viewerAutoCloseTimer = null;
 
-// OK 文案展示状态
-let wishAnimating = false;
-let lastWishIndex = -1;
+// OK 手势：粒子聚成名字的展示状态
+const NAME_HOLD_MS = 3600;     // 触发后至少展示多久（手势继续比着 OK 则一直保持）
+let nameHoldUntil = 0;
 
 // 手势平滑 / 手掌旋转追踪
 let smoothOpenness = 0;
 let smoothScale = 1;
 let spinLastT = 0;             // 上一帧旋掌更新的时间戳
-let smoothSpin = 0;            // 平滑后的输出角速度（已含镜像/方向与增益）
-let spinSamples = [];          // 最近的手掌角度采样 [{t, a}]，a 连续展开，用于最小二乘求角速度
-let spinRate = 0;              // 当前手掌角速度估计（rad/s，未镜像）
+let spinPrevAngle = 0;         // 上一帧手掌朝向角，用于求单帧增量
+let smoothSpin = 0;            // 仅用于调试/HUD 的角速度估计
 let spinHandIdx = -1;          // 上一帧用于测量旋掌的手，换手时重置角度基准
-const SPIN_GAIN = 1.7;         // 对称增益（两个方向一致）
-const SPIN_MAX = 3.2;          // 输出角速度上限（rad/s）
+let spinLastMoveT = 0;         // 最近一次有效旋转的时间（用于旋掌状态保持）
+const spinHanded = [0, 0];     // 每只手的旋向基准（由横轴×主轴叉积符号决定，±1）
+const SPIN_GAIN = 1.0;         // 角度直接映射：手掌转多少度，树转多少度
 const SPIN_SIGN = 1;           // 1 = 屏幕顺时针 → 树俯视顺时针（与手同向）；改 -1 可反向
-const SPIN_DEAD_RATE = 0.24;   // 软死区（rad/s，约 14°/s）：低于它视为手抖
-const SPIN_GLITCH_ANGLE = 0.6; // 单帧角度跳变超过它（约 34°）视为跟踪异常
-const SPIN_WINDOW_MS = 120;    // 速度估计窗口（约 4 帧@30fps，兼顾抗噪与跟手）
-const SPIN_MIN_SPAN_MS = 40;   // 窗口内至少要有这么长跨度才估计速度
-const SPIN_SMOOTH_RATE = 18;   // 输出角速度平滑速率（越大越跟手）
+const SPIN_MIN_DELTA = 0.004;  // 单帧角度变化的最小死区（手大时）；手越小按掌长动态放大
+const SPIN_MAX_DELTA = 0.009;  // 小手的动态死区上限（约 0.5°）
+const SPIN_DELTA_SCALE = 0.0012; // 死区 ≈ 0.0012 / 掌长(归一化)：手在画面里越小，角度噪声越大
+
+/** 当前手势灵敏度（0.6 很稳 … 1.0 标准 … 1.6 很灵敏），由右侧「手势训练师」面板滑块实时调整 */
+function gestureSens() {
+  const s = Number(learnConfig.sensitivity);
+  return Number.isFinite(s) ? clamp(s, 0.6, 1.6) : 1;
+}
+/** OK 确认保持时长随灵敏度微调：越灵敏确认越快 */
+function okConfirmMs() {
+  return Math.round(OK_CONFIRM_MS * clamp(1.15 - 0.3 * (gestureSens() - 1), 0.75, 1.35));
+}
+/** 比 V 的确认保持时长，同样随灵敏度微调 */
+function victoryConfirmMs() {
+  return Math.round(VICTORY_CONFIRM_MS * clamp(1.15 - 0.3 * (gestureSens() - 1), 0.75, 1.35));
+}
+const SPIN_JUMP_LIMIT = 0.5;   // 单帧角度跳变超过约 29° 视为跟踪异常，丢弃该帧
+const SPIN_IDLE_MS = 160;      // 停止转动多久后不再算「旋掌」状态
 // 手势连续量的平滑速率（1/s，按时间指数平滑，帧率变化时手感一致）
-const SMOOTH_OPEN_RATE = 13;       // 有手时：张合度跟随速度（原每帧 0.32@30fps ≈ 11.6）
-const SMOOTH_SCALE_RATE = 6.5;     // 有手时：缩放跟随速度（原每帧 0.18@30fps ≈ 5.95）
+const SMOOTH_OPEN_RATE = 20;       // 有手时：张合度跟随速度（调快，聚散更跟手）
+const SMOOTH_SCALE_RATE = 10.5;    // 有手时：缩放跟随速度（调快，缩放更跟手）
 const SMOOTH_IDLE_OPEN_RATE = 6.5; // 无手时：张合度/旋转回正速度（原每帧 0.2@30fps ≈ 6.7）
 const SMOOTH_IDLE_SCALE_RATE = 4.8;// 无手时：缩放回到 1 的速度（原每帧 0.15@30fps ≈ 4.9）
 let gestureLastT = 0;          // 上一帧手势更新的时间戳（用于按时间平滑）
 let okPrev = false;          // 上一帧 OK 状态，用于边沿触发
 let okCooldownUntil = 0;     // OK 触发冷却
+let victoryPrev = false;     // 上一帧比 V 状态，用于边沿触发
+let colorCooldownUntil = 0;  // 换配色触发冷却
 let currentLandmarks = [];  // 当前帧手部关键点，供全屏追踪可视化使用
 let leadHandIdx = 0;        // 主导手索引（做「9」手势检测用）
 let trackingVisible = true; // 全屏追踪可视化开关（V 键切换）
@@ -136,14 +157,19 @@ function resetRuleState() {
   pointSince[0] = pointSince[1] = 0;
   okSince[0] = okSince[1] = 0;
   okStart[0] = okStart[1] = 0;
+  victoryStates[0] = victoryStates[1] = false;
+  victorySince[0] = victorySince[1] = 0;
+  victoryStart[0] = victoryStart[1] = 0;
   okPrev = false;
   okCooldownUntil = 0;
+  victoryPrev = false;
+  colorCooldownUntil = 0;
   spinLastT = 0;
   smoothSpin = 0;
   smoothOpenness = 0;
-  spinSamples = [];
-  spinRate = 0;
   spinHandIdx = -1;
+  spinLastMoveT = 0;
+  extSmooth[0] = extSmooth[1] = null;
 }
 
 /**
@@ -213,6 +239,33 @@ function showToast(msg, dur = 2600) {
   toastTimer = setTimeout(() => els.toast.classList.remove("is-visible"), dur);
 }
 bus.on("ui:toast", ({ msg, dur }) => showToast(msg, dur));
+
+// 换配色时的醒目反馈：顶部大号配色横幅 + 整屏主题色光晕一闪
+let paletteBannerTimer = null;
+bus.on("ui:palette", ({ label, color }) => {
+  const banner = document.getElementById("palette-banner");
+  const flash = document.getElementById("palette-flash");
+  const nameEl = document.getElementById("palette-banner-name");
+  if (!banner || !flash || !nameEl) return;
+  const col = color || "#ffd6a0";
+  nameEl.textContent = label;
+  banner.style.setProperty("--palette-glow", col);
+  banner.classList.remove("is-visible");
+  void banner.offsetWidth;            // 重启动画
+  banner.classList.add("is-visible");
+  clearTimeout(paletteBannerTimer);
+  paletteBannerTimer = setTimeout(() => banner.classList.remove("is-visible"), 1800);
+  flash.style.background = `radial-gradient(ellipse at 50% 45%, ${col}66 0%, transparent 62%)`;
+  flash.animate([{ opacity: 0.95 }, { opacity: 0 }], { duration: 900, easing: "ease-out" });
+});
+
+// 演示 / 无摄像头时，点击底部「比 V 换配色」也能切换（摄像头模式下仍用 V 手势）
+const victoryDockItem = document.querySelector('.gesture-item[data-gesture="victory"]');
+if (victoryDockItem) {
+  victoryDockItem.style.cursor = "pointer";
+  victoryDockItem.title = "比 V 手势或点击这里切换配色";
+  victoryDockItem.addEventListener("click", () => { gesture.victoryPulse++; });
+}
 
 /* ============================================================
    一·五、题字（To: xxx）—— 编辑 / 自适应字号 / 本地保存
@@ -301,6 +354,162 @@ window.addEventListener("resize", () => {
 })();
 
 /* ============================================================
+   一·六、背景音乐
+   - 优先播放 music/last-christmas.mp3（用户自备的歌曲文件）
+   - 文件缺失时自动改用内置合成曲目（bgm-synth.js：公版圣诞颂歌 + 原创小曲，循环轮播）
+   - 进入体验（点「开启摄像头」/「无摄像头漫游」）后开始播放并淡入
+   - 顶栏音符按钮可随时开关，状态记在本地
+   ============================================================ */
+const BGM_KEY = "xmas-bgm-v1";
+const BGM_VOLUME = 0.55;
+let bgmWanted = true;        // 用户希望的开关状态（本地记忆）
+let bgmMode = "none";        // "file" 自备歌曲 | "synth" 内置合成 | "none" 均不可用
+let bgmFadeTimer = 0;
+let experienceEntered = false;
+
+const builtinBgm = new BuiltinBgm();
+builtinBgm.onTrack = () => updateMusicBtn();
+
+function updateMusicBtn() {
+  const btn = els.musicBtn, bgm = els.bgm;
+  if (!btn) return;
+  const ready = bgmMode !== "none";
+  const on = bgmWanted && ready;
+  const playing = bgmMode === "file"
+    ? !!(bgm && !bgm.paused)
+    : bgmMode === "synth" && builtinBgm.playing;
+  btn.classList.toggle("is-off", !on);
+  btn.classList.toggle("is-playing", playing);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.disabled = !ready;
+  if (!ready) {
+    btn.title = "当前浏览器不支持背景音乐";
+  } else if (bgmMode === "file") {
+    btn.title = on ? "关闭背景音乐" : "开启背景音乐";
+  } else {
+    btn.title = `${on ? "关闭" : "开启"}背景音乐 · 内置曲目：${builtinBgm.trackName}`;
+  }
+}
+
+/** 音量渐变（淡入/淡出），淡出到 0 后暂停（仅用于自备 mp3） */
+function fadeBgm(to, ms = 700) {
+  const bgm = els.bgm;
+  if (!bgm) return;
+  clearInterval(bgmFadeTimer);
+  bgmFadeTimer = 0;
+  const from = bgm.volume, steps = Math.max(1, Math.round(ms / 40));
+  let i = 0;
+  bgmFadeTimer = setInterval(() => {
+    i++;
+    const p = Math.min(1, i / steps);
+    bgm.volume = clamp(from + (to - from) * p, 0, 1);
+    if (p >= 1) {
+      clearInterval(bgmFadeTimer);
+      bgmFadeTimer = 0;
+      if (to <= 0) bgm.pause();
+    }
+  }, 40);
+}
+
+/** 自动播放被浏览器拦截时：用户第一次点击/按键任意位置就解锁起播 */
+let bgmUnlockArmed = false;
+function armBgmUnlock() {
+  if (bgmUnlockArmed) return;
+  bgmUnlockArmed = true;
+  const unlock = () => { disarmBgmUnlock(); tryPlayBgm(); };
+  window.addEventListener("pointerdown", unlock, true);
+  window.addEventListener("keydown", unlock, true);
+  window.addEventListener("touchstart", unlock, { capture: true, passive: true });
+  bgmUnlockHandler = unlock;
+}
+let bgmUnlockHandler = null;
+function disarmBgmUnlock() {
+  if (!bgmUnlockArmed || !bgmUnlockHandler) return;
+  bgmUnlockArmed = false;
+  window.removeEventListener("pointerdown", bgmUnlockHandler, true);
+  window.removeEventListener("keydown", bgmUnlockHandler, true);
+  window.removeEventListener("touchstart", bgmUnlockHandler, true);
+  bgmUnlockHandler = null;
+}
+
+/** 立即尝试播放；在用户手势内调用或用户已与页面交互过时不会被拦截 */
+function tryPlayBgm() {
+  if (!bgmWanted || bgmMode === "none") return;
+  if (bgmMode === "file") {
+    const bgm = els.bgm;
+    if (!bgm || !bgm.paused) return;
+    const p = bgm.play();
+    if (p && p.then) {
+      p.then(() => { disarmBgmUnlock(); bgm.volume = 0; fadeBgm(BGM_VOLUME, 1400); updateMusicBtn(); })
+        .catch(() => { armBgmUnlock(); updateMusicBtn(); });
+    }
+  } else if (bgmMode === "synth") {
+    builtinBgm.start().then(updateMusicBtn).catch(() => armBgmUnlock());
+    if (builtinBgm.ctx && builtinBgm.ctx.state !== "running") armBgmUnlock();
+    updateMusicBtn();
+  }
+}
+
+/** 自备歌曲不可用 → 退回内置合成曲目 */
+function useBuiltinBgm() {
+  if (bgmMode === "file") return;
+  bgmMode = builtinBgm.supported ? "synth" : "none";
+  updateMusicBtn();
+  if (bgmMode === "synth" && bgmWanted) tryPlayBgm();
+}
+
+(() => {
+  const bgm = els.bgm;
+  try { bgmWanted = localStorage.getItem(BGM_KEY) !== "0"; } catch (e) { /* 忽略 */ }
+
+  if (bgm) {
+    bgm.volume = 0;
+    bgm.addEventListener("canplay", () => {
+      if (bgmMode === "file") return;
+      bgmMode = "file";
+      if (builtinBgm.playing) builtinBgm.stop();
+      updateMusicBtn();
+      if (bgmWanted) tryPlayBgm();   // 文件就绪立即起播（放行时连进入体验前的封面页也有音乐）
+    });
+    bgm.addEventListener("error", () => {
+      if (bgmMode !== "file") useBuiltinBgm();
+    });
+    bgm.addEventListener("play", updateMusicBtn);
+    bgm.addEventListener("pause", updateMusicBtn);
+  }
+
+  els.musicBtn?.addEventListener("click", () => {
+    if (bgmMode === "none") return;
+    bgmWanted = !bgmWanted;
+    try { localStorage.setItem(BGM_KEY, bgmWanted ? "1" : "0"); } catch (e) { /* 忽略 */ }
+    if (bgmWanted) {
+      tryPlayBgm();
+    } else if (bgmMode === "file") {
+      disarmBgmUnlock();
+      fadeBgm(0, 450);
+    } else {
+      disarmBgmUnlock();
+      builtinBgm.stop();
+    }
+    updateMusicBtn();
+  });
+
+  // 自备歌曲在脚本加载前就已失败（如 404）→ 走内置曲目；已就绪（如 bfcache 恢复）→ 直接起播
+  if (!bgm || bgm.error || bgm.networkState === HTMLMediaElement.NETWORK_NO_SOURCE) {
+    useBuiltinBgm();
+  } else if (bgm.readyState >= 3) {
+    bgmMode = "file";
+    updateMusicBtn();
+    tryPlayBgm();
+  } else {
+    updateMusicBtn();
+  }
+
+  // 调试句柄：控制台可用 __bgmDebug() 查看当前模式与曲目
+  window.__bgmDebug = () => ({ mode: bgmMode, wanted: bgmWanted, entered: experienceEntered, synth: builtinBgm.debug() });
+})();
+
+/* ============================================================
    二、加载手部模型
    ============================================================ */
 function setStatus(text, kind = "") {
@@ -315,9 +524,10 @@ async function loadHandModel() {
     baseOptions: { modelAssetPath: "./hand_landmarker.task", delegate },
     numHands: 2,
     runningMode: "VIDEO",
-    minHandDetectionConfidence: 0.55,
-    minHandPresenceConfidence: 0.55,
-    minTrackingConfidence: 0.5,
+    // 阈值略放宽：手较小 / 离镜头稍远时置信度偏低，避免识别忽有忽无
+    minHandDetectionConfidence: 0.45,
+    minHandPresenceConfidence: 0.45,
+    minTrackingConfidence: 0.4,
   });
   try {
     // 本地 WASM 目录；自动探测 SIMD 支持并加载对应文件
@@ -357,9 +567,10 @@ const CONNECTIONS = [
 function classifyHand(lm, handIdx) {
   const wrist = lm[0];
   const scale = Math.max(dist(wrist, lm[9]), 0.02);
+  // 灵敏度：ease 为正 → 阈值放宽、更容易触发；为负 → 更严格、更抗误触
+  const ease = gestureSens() - 1;
   const fingers = [[5,6,8], [9,10,12], [13,14,16], [17,18,20]];
-  let total = 0;
-  const exts = [];
+  const rawExts = [];
   for (const [mcp, pip, tip] of fingers) {
     // ① 角度法：mcp-pip-tip 夹角，越接近 180° 越直
     const deg = angleAt(lm[mcp], lm[pip], lm[tip]);
@@ -369,11 +580,20 @@ function classifyHand(lm, handIdx) {
     const tipD = dist(lm[tip], wrist);
     const distExt = clamp((tipD / (mcpD + 1e-6) - 1.08) / 0.55); // 1.08→0, 1.63→1
     // 融合：角度为主、距离为辅，互补两种失效姿态（侧对镜头 / 指向镜头）
-    const e = clamp(angleExt * 0.7 + distExt * 0.3);
-    exts.push(e);
-    total += e;
+    rawExts.push(clamp(angleExt * 0.7 + distExt * 0.3));
   }
-  const openness = total / 4;
+  // 轻量时间平滑（新帧权重 0.55）：小手离得远时关键点抖动更大，平滑后手势判定更稳
+  const prevExts = extSmooth[handIdx];
+  const exts = rawExts;
+  if (prevExts) {
+    for (let i = 0; i < 4; i++) {
+      prevExts[i] += (rawExts[i] - prevExts[i]) * 0.55;
+      exts[i] = prevExts[i];
+    }
+  } else {
+    extSmooth[handIdx] = Float32Array.from(rawExts);
+  }
+  const openness = (exts[0] + exts[1] + exts[2] + exts[3]) / 4;
 
   const idx = exts[0];
   const othersMax = Math.max(exts[1], exts[2], exts[3]);
@@ -393,8 +613,10 @@ function classifyHand(lm, handIdx) {
   const tHand = performance.now();
   const wasPinch = pinchStates[handIdx];
   // 严格进入 / 宽松保持；宽松保持超过 HYST_HOLD_MS 未再满足严格条件 → 强制过期
-  const pinchStrict = pinchRatio < 0.38;
-  let pinch = wasPinch ? pinchRatio < 0.55 : pinchStrict;
+  // 指尖距离比值在手掌较小时噪声会被放大，阈值适当放宽一点以照顾小手；并随灵敏度缩放
+  const pinchK = 1 + 0.35 * ease;
+  const pinchStrict = pinchRatio < 0.44 * pinchK;
+  let pinch = wasPinch ? pinchRatio < Math.min(0.75, 0.62 * pinchK) : pinchStrict;
   if (pinchStrict) pinchSince[handIdx] = tHand;
   else if (wasPinch && tHand - pinchSince[handIdx] > HYST_HOLD_MS) pinch = false;
   if (fingersCurled) pinch = false;          // 握拳优先，绝不判为捏合
@@ -407,58 +629,102 @@ function classifyHand(lm, handIdx) {
   //   ③ 食指弯向拇指（exts[0] < 0.58），排除食指伸直只是碰巧凑近拇指的情况
   //   ④ 候选 OK 必须连续保持 OK_CONFIRM_MS 才确认，保持阶段才用略宽的迟滞防抖
   const wasOk = okStates[handIdx];
-  const ringClosed = pinchRatio < 0.46;                 // 拇指食指成圈
-  const threeFingersUp = exts[1] > 0.58 && exts[2] > 0.58 && exts[3] > 0.58;
-  const indexCurled = exts[0] < 0.58;                   // 食指弯成圈的一部分
+  const ringClosed = pinchRatio < Math.min(0.68, 0.52 * pinchK);  // 拇指食指成圈（小手噪声大，略放宽）
+  const extUp = clamp(0.56 - 0.14 * ease, 0.42, 0.68);
+  const indexCurlMax = clamp(0.6 + 0.12 * ease, 0.48, 0.74);
+  const threeFingersUp = exts[1] > extUp && exts[2] > extUp && exts[3] > extUp;
+  const indexCurled = exts[0] < indexCurlMax;           // 食指弯成圈的一部分
   const okStrict = ringClosed && threeFingersUp && indexCurled;
-  const okLoose = pinchRatio < 0.6 && exts[1] > 0.5 && exts[2] > 0.5 && exts[3] > 0.5 && exts[0] < 0.66;
+  const okLoose = pinchRatio < Math.min(0.8, 0.66 * pinchK)
+    && exts[1] > extUp - 0.08 && exts[2] > extUp - 0.08 && exts[3] > extUp - 0.08
+    && exts[0] < indexCurlMax + 0.08;
   let ok = wasOk ? okLoose : okStrict;
   if (okStrict) okSince[handIdx] = tHand;
   else if (wasOk && tHand - okSince[handIdx] > HYST_HOLD_MS) ok = false;
   if (!ok) okStart[handIdx] = 0;
   else if (!wasOk || okStart[handIdx] === 0) okStart[handIdx] = tHand;
   okStates[handIdx] = ok;                               // 迟滞状态记录「候选 OK」
-  ok = ok && tHand - okStart[handIdx] >= OK_CONFIRM_MS; // 对外只确认保持够久的 OK
+  ok = ok && tHand - okStart[handIdx] >= okConfirmMs(); // 对外只确认保持够久的 OK
 
   // 指向（伸食指）：食指指尖明显比其余三指伸得更远，且食指关节够直。
   //   这样即使手掌侧转/其余三指自然半弯，也能稳定识别，不再被误判为「旋掌」。
   //   带迟滞防抖：进入严格、保持宽松。
   const wasPoint = pointStates[handIdx];
-  const pointOk = indexBend > 145 && indexReach > 1.22 && idx > othersMax + 0.06;
-  const pointKeep = indexBend > 132 && indexReach > 1.14 && idx > othersMax + 0.02;
+  const pointOk = indexBend > 142 - 14 * ease
+    && indexReach > 1.18 - 0.1 * ease
+    && idx > othersMax + Math.max(0.02, 0.05 - 0.03 * ease);
+  const pointKeep = indexBend > 129 - 14 * ease
+    && indexReach > 1.1 - 0.08 * ease
+    && idx > othersMax + Math.max(0.005, 0.015 - 0.02 * ease);
   let point = wasPoint ? pointKeep : pointOk;
   if (pointOk) pointSince[handIdx] = tHand;
   else if (wasPoint && tHand - pointSince[handIdx] > HYST_HOLD_MS) point = false;
   pointStates[handIdx] = point;
 
-  // 互斥：OK(心愿文案) 优先，抑制指向/捏合，避免一个手势同时触发多种效果。
-  if (ok) { point = false; pinch = false; }
+  // 比 V（✌️）→ 切换圣诞树配色：食指 + 中指伸直并分开成 V，无名指 + 小指握起。
+  //   判定尽量宽松跟手（小手 / 斜着比 V 也能触发）：
+  //   ① 食中指「伸得够直」且明显比无名/小指更伸（相对差，而非死卡绝对值）
+  //   ② 指尖间距用 3D 距离（含 z）并按掌长归一化，手掌略侧对镜头时 2D 间距缩水也能识别；
+  //      同时要求间距大于并拢两指的约 0.3，避免「两指并拢」误判。
+  //   带迟滞 + 短暂确认保持防误触。
+  const vUp = clamp(0.50 - 0.14 * ease, 0.34, 0.64);
+  const vDown = clamp(0.46 + 0.14 * ease, 0.34, 0.62);
+  const vGap2 = dist(lm[8], lm[12]) / scale;
+  const vGap3 = Math.hypot(lm[8].x - lm[12].x, lm[8].y - lm[12].y, (lm[8].z || 0) - (lm[12].z || 0)) / scale;
+  const vGap = Math.max(vGap2, vGap3 * 0.9);
+  const upMin = Math.min(exts[0], exts[1]);
+  const downMax = Math.max(exts[2], exts[3]);
+  const wasVictory = victoryStates[handIdx];
+  const victoryStrict = upMin > vUp && downMax < vDown
+    && upMin > downMax + 0.14
+    && vGap > 0.36 - 0.06 * ease;
+  const victoryLoose = upMin > vUp - 0.12 && downMax < vDown + 0.12
+    && upMin > downMax + 0.07
+    && vGap > 0.24 - 0.05 * ease;
+  let victory = wasVictory ? victoryLoose : victoryStrict;
+  if (victoryStrict) victorySince[handIdx] = tHand;
+  else if (wasVictory && tHand - victorySince[handIdx] > HYST_HOLD_MS) victory = false;
+  if (!victory) victoryStart[handIdx] = 0;
+  else if (!wasVictory || victoryStart[handIdx] === 0) victoryStart[handIdx] = tHand;
+  victoryStates[handIdx] = victory;
+  victory = victory && tHand - victoryStart[handIdx] >= victoryConfirmMs();
+
+  // 互斥：OK(心愿文案) 优先，抑制指向/捏合/比 V，避免一个手势同时触发多种效果。
+  if (ok) { point = false; pinch = false; victory = false; }
+  if (victory) { point = false; pinch = false; }
 
   const cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
   const cy = (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5;
 
-  // 手掌朝向角：融合「掌宽横轴(5→17)」与「掌长主轴(0→9)」，
-  // 单用横轴在手腕翻转时角度变化不连续，融合后两个方向都稳定对称。
-  const ax = lm[17].x - lm[5].x, ay = lm[17].y - lm[5].y;      // 横轴
-  const bx = lm[9].x - lm[0].x, by = lm[9].y - lm[0].y;        // 主轴
-  // 主轴绕横轴的关系：取主轴相对横轴旋转 90° 的朝向
+  // 手掌朝向角（有向、连续，可整圈旋转）：
+  // 掌宽横轴（食指/中指根均值 → 无名/小指根均值，四指根平均降噪）与
+  // 掌长主轴（腕 → 四指根中心）理论上相差 ±90°，符号由叉积决定（按手锁定）。
+  // 每根轴都用多个关键点平均：手小/离得远时角度噪声约减半，旋转更稳。
+  // 不再折叠到 ±90°，旋转经过竖直/水平位置时角度不会跳变。
+  const ax = (lm[13].x + lm[17].x - lm[5].x - lm[9].x) * 0.5;
+  const ay = (lm[13].y + lm[17].y - lm[5].y - lm[9].y) * 0.5;
+  const bx = (lm[5].x + lm[9].x + lm[13].x + lm[17].x) * 0.25 - lm[0].x;
+  const by = (lm[5].y + lm[9].y + lm[13].y + lm[17].y) * 0.25 - lm[0].y;
+  const wH = ax * ax + ay * ay;
+  const wL = bx * bx + by * by;
+  const cross = ax * by - ay * bx;
+  const denom = Math.sqrt(wH * wL);
+  if (denom > 1e-6) {
+    const c = cross / denom;
+    if (Math.abs(c) > 0.35) spinHanded[handIdx] = c > 0 ? 1 : -1;
+  }
+  const handed = spinHanded[handIdx] || 1;
   const angleH = Math.atan2(ay, ax);
-  const angleL = Math.atan2(by, bx) - Math.PI / 2;
-  // 两个轴都是无向直线：左右手/掌心朝向不同会让两个角度估计正好相差 π，
-  // 先折到 [-π/2, π/2] 对齐到同一方向，再做加权平均，避免权重变化时角度被拉偏。
+  const angleL = Math.atan2(by, bx) - handed * Math.PI / 2;
   let diff = angleL - angleH;
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
-  if (diff > Math.PI / 2) diff -= Math.PI;
-  else if (diff < -Math.PI / 2) diff += Math.PI;
   // 按两轴投影长度平方加权：手掌侧对镜头时横轴投影变短、噪声大，
   // 权重自动让给更稳的主轴；正对镜头时两者兼顾。
-  const wH = ax * ax + ay * ay;
-  const wL = bx * bx + by * by;
-  const palmAngle = angleH + diff * (wH / (wH + wL + 1e-9));
+  const palmAngle = angleH + diff * (wL / (wH + wL + 1e-9));
 
   return {
-    openness, pinch, point, ok, indexBend, indexReach, palmAngle, exts, pinchRatio,
+    openness, pinch, point, ok, victory, indexBend, indexReach, palmAngle, palmScale: scale, exts, pinchRatio,
     palm: { x: cx, y: cy },
   };
 }
@@ -485,25 +751,33 @@ function updateGesture(results) {
     gesture.spin = smoothSpin;
     gesture.spinActive = false;
     gesture.ok = false;
+    gesture.victory = false;
     okPrev = false;
-    spinSamples = [];
+    victoryPrev = false;
     spinLastT = 0;
-    spinRate = 0;
     spinHandIdx = -1;
+    spinLastMoveT = 0;
     pointStates[0] = pointStates[1] = false;
     pinchStates[0] = pinchStates[1] = false;
     okStates[0] = okStates[1] = false;
+    victoryStates[0] = victoryStates[1] = false;
+    extSmooth[0] = extSmooth[1] = null;
     pointSince[0] = pointSince[1] = 0;
     pinchSince[0] = pinchSince[1] = 0;
     okSince[0] = okSince[1] = 0;
     okStart[0] = okStart[1] = 0;
+    victorySince[0] = victorySince[1] = 0;
+    victoryStart[0] = victoryStart[1] = 0;
     gesture.mode = "idle";
     renderDebug("未检测到手\n把手伸到摄像头前试试");
     return list;
   }
 
   const hs = list.map((lm, i) => classifyHand(lm, i));
-  for (let i = hs.length; i < 2; i++) { pinchStates[i] = false; pointStates[i] = false; okStates[i] = false; okStart[i] = 0; }
+  for (let i = hs.length; i < 2; i++) {
+    pinchStates[i] = false; pointStates[i] = false; okStates[i] = false; okStart[i] = 0;
+    victoryStates[i] = false; victoryStart[i] = 0;
+  }
 
   // 平滑张合度与缩放，消除识别抖动（按时间平滑，跟手又不受帧率影响）
   const rawOpenness = hs.reduce((s, h) => s + h.openness, 0) / hs.length;
@@ -513,9 +787,11 @@ function updateGesture(results) {
   gesture.pinch = hs.some(h => h.pinch) && !okNow;
   gesture.point = hs.some(h => h.point) && !okNow;
   gesture.ok = okNow;
+  const victoryNow = hs.some(h => h.victory) && !okNow;
+  gesture.victory = victoryNow;
 
-  // OK 手势：从无到有时发一次脉冲（带冷却，避免持续触发）
-  // 接管模式下交给 ML 层的边沿触发，这里跳过，避免同一手势触发两次文案
+  // OK 手势 / 比 V：从无到有时各发一次脉冲（带冷却，避免持续触发）
+  // 接管模式下交给 ML 层的边沿触发，这里跳过，避免同一手势触发两次
   const tOk = now();
   const mlDriving = learnConfig.takeover && !learnConfig.previewMode;
   if (okNow && !okPrev && tOk > okCooldownUntil && !mlDriving) {
@@ -523,6 +799,11 @@ function updateGesture(results) {
     okCooldownUntil = tOk + OK_COOLDOWN_MS;
   }
   okPrev = okNow;
+  if (victoryNow && !victoryPrev && tOk > colorCooldownUntil && !mlDriving) {
+    gesture.victoryPulse++;
+    colorCooldownUntil = tOk + COLOR_COOLDOWN_MS;
+  }
+  victoryPrev = victoryNow;
 
   // 主导手：优先正在指向的，其次捏合的
   let pointerIdx = hs.findIndex(h => h.point);
@@ -532,70 +813,46 @@ function updateGesture(results) {
   const pointer = hs[pointerIdx] || hs[0];
   const okHand = hs.find(h => h.ok) || pointer;
 
-  // —— 手掌顺/逆时针旋转 → 角速度 ——
-  // 角度来自 classifyHand 中「掌宽横轴 + 腕→中指根主轴」的按长度加权融合。
-  // 对最近约 120ms 的角度采样做最小二乘直线拟合，斜率即角速度：
-  // 比单帧差分抗抖动、比多层指数平滑跟手，方向反转时随斜率连续过零，不会卡住。
-  const tNow = now();
-  if (pointerIdx !== spinHandIdx) {
-    // 测量对象换手：丢弃旧角度基准，避免跨手跳变被当成高速旋转
-    spinHandIdx = pointerIdx;
-    spinSamples = [];
-    spinRate = 0;
-    spinLastT = 0;
-  }
+  // —— 手掌顺/逆时针旋转 → 直接映射为树的旋转角度 ——
+  // 不再估算角速度（拟合窗口 + 死区 + 平滑会带来延迟、慢转不动、停手滑行）。
+  // 改为每帧把掌心朝向角的角度增量直接累加到 spinTotal：
+  // 手转多少树就转多少，慢速能精细转、停手即停、反向立即反向。
   const pa = pointer.palmAngle;
-  const dtMs = spinLastT ? tNow - spinLastT : 16;
-  if (dtMs > 150) { spinSamples = []; spinRate = 0; }   // 丢帧/暂停后重新建立基准
-
-  let glitch = false;
-  if (spinSamples.length) {
-    const last = spinSamples[spinSamples.length - 1];
-    let d = pa - last.a;
+  const tNow = now();
+  const indexLeading = gesture.point || gesture.pinch || gesture.ok || gesture.victory;
+  if (pointerIdx !== spinHandIdx || spinLastT === 0) {
+    // 换手 / 首帧：只建立角度基准，不产生增量
+    spinHandIdx = pointerIdx;
+    spinPrevAngle = pa;
+    spinLastT = tNow;
+  } else {
+    const dtMs = tNow - spinLastT;
+    let d = pa - spinPrevAngle;
     if (d > Math.PI) d -= Math.PI * 2;
     else if (d < -Math.PI) d += Math.PI * 2;
-    if (Math.abs(d) > SPIN_GLITCH_ANGLE) {
-      // 单帧角度跳变（跟踪抖动/遮挡）：以当前角度为新基准，速度归零，不产生尖峰
-      glitch = true;
-      spinSamples = [{ t: tNow, a: pa }];
-      spinRate = 0;
+    spinPrevAngle = pa;
+    spinLastT = tNow;
+
+    // 伸食指 / 捏合 / OK 时掌心角度变化不算旋掌（互斥）；
+    // 丢帧太久或单帧大跳变（遮挡、跟踪跳点）丢弃该帧，避免树突然猛转。
+    // 死区按手掌在画面中的大小自适应：手越小（掌长越短）角度噪声越大，死区越大。
+    const rotSens = 1 + 0.6 * (gestureSens() - 1);   // 越灵敏，旋转死区越小
+    const minDelta = Math.max(0.0025,
+      clamp(SPIN_DELTA_SCALE / (pointer.palmScale || 0.12), SPIN_MIN_DELTA, SPIN_MAX_DELTA) / rotSens);
+    const valid = !indexLeading && dtMs > 0 && dtMs < 180 && Math.abs(d) < SPIN_JUMP_LIMIT;
+    if (valid && Math.abs(d) > minDelta) {
+      const delta = d * SPIN_GAIN * SPIN_SIGN;
+      gesture.spinTotal += delta;
+      spinLastMoveT = tNow;
+      const instVel = delta / Math.max(dtMs / 1000, 0.008);
+      smoothSpin = smoothSpin * 0.55 + instVel * 0.45;
     } else {
-      spinSamples.push({ t: tNow, a: last.a + d });
+      smoothSpin *= 0.55;
     }
-  } else {
-    spinSamples.push({ t: tNow, a: pa });
   }
-  if (!glitch) {
-    while (spinSamples.length > 1 && spinSamples[0].t < tNow - SPIN_WINDOW_MS) spinSamples.shift();
-  }
-  const s0 = spinSamples[0], sN = spinSamples[spinSamples.length - 1];
-  if (sN.t - s0.t >= SPIN_MIN_SPAN_MS) {
-    const n = spinSamples.length;
-    let st = 0, sa = 0, stt = 0, sta = 0;
-    for (const s of spinSamples) {
-      const x = (s.t - s0.t) / 1000;
-      st += x; sa += s.a; stt += x * x; sta += x * s.a;
-    }
-    const den = n * stt - st * st;
-    spinRate = den > 1e-9 ? (n * sta - st * sa) / den : 0;
-  } else if (glitch) {
-    spinRate = 0;
-  }
-
-  // 软死区：去掉小抖动而不是硬切成 0，慢速旋转也能平滑输出
-  const soft = Math.sign(spinRate) * Math.max(0, Math.abs(spinRate) - SPIN_DEAD_RATE);
-  const targetSpin = clamp(soft * SPIN_GAIN * SPIN_SIGN, -SPIN_MAX, SPIN_MAX);
-  const dtSec = clamp(dtMs / 1000, 0.008, 0.05);
-  smoothSpin += (targetSpin - smoothSpin) * (1 - Math.exp(-dtSec * SPIN_SMOOTH_RATE));
-
-  // 旋转与「食指主导」手势互斥：
-  //   伸食指 / 捏合 / OK 时，掌心角度的变化不该被当成「旋掌」，
-  //   避免「明明是伸食指却被识别成向右旋转」。
-  const indexLeading = gesture.point || gesture.pinch || gesture.ok;
-  if (indexLeading) { smoothSpin = 0; spinSamples = []; spinRate = 0; }
-  spinLastT = tNow;
+  if (tNow - spinLastMoveT > SPIN_IDLE_MS) smoothSpin = 0;
   gesture.spin = smoothSpin;
-  gesture.spinActive = !indexLeading && Math.abs(smoothSpin) > 0.12;
+  gesture.spinActive = !indexLeading && !!spinLastMoveT && tNow - spinLastMoveT < SPIN_IDLE_MS;
 
   // 镜像到用户看到的画面
   const palmX = 1 - pointer.palm.x;
@@ -618,8 +875,9 @@ function updateGesture(results) {
   while (gesture.palmPath.length && gesture.palmPath[0].t < cutoff) gesture.palmPath.shift();
   if (gesture.palmPath.length > 48) gesture.palmPath.shift();
 
-  // 模式优先级：OK > 指向 > 捏合 > 旋转 > 握拳/张开
+  // 模式优先级：OK > 比 V > 指向 > 捏合 > 旋转 > 握拳/张开
   gesture.mode = gesture.ok ? "ok"
+    : gesture.victory ? "victory"
     : gesture.point ? "point"
     : gesture.pinch ? "pinch"
     : gesture.spinActive ? "spin"
@@ -630,10 +888,11 @@ function updateGesture(results) {
     const fmt = (h, i) => `手${i} 指[${h.exts.map(e => e.toFixed(2)).join(" ")}] ` +
       `弯${h.indexBend.toFixed(0)}° 伸距${(h.indexReach || 0).toFixed(2)} ` +
       `圈${h.pinchRatio.toFixed(2)} ` +
-      `${h.point ? "●指" : "○"}${h.pinch ? "捏" : ""}${h.ok ? "OK" : ""} 张${h.openness.toFixed(2)}`;
+      `${h.point ? "●指" : "○"}${h.pinch ? "捏" : ""}${h.ok ? "OK" : ""}${h.victory ? "V" : ""} 张${h.openness.toFixed(2)}`;
     const lines = hs.map(fmt);
     lines.push(`→ 模式 ${gesture.mode}  指${gesture.point ? "✓" : "✗"} OK${gesture.ok ? "✓" : "✗"} 旋${gesture.spin.toFixed(2)}`);
-    lines.push(`OK: 圈<0.46 + 三指>0.58 + 食指弯<0.58，保持${OK_CONFIRM_MS}ms`);
+    lines.push(`OK: 圈<0.52 + 三指>0.56 + 食指弯<0.60，保持${okConfirmMs()}ms`);
+    lines.push(`灵敏度 ${Math.round(gestureSens() * 100)}%（右侧训练师面板底部可调）`);
     lines.push(`指: 弯>145° 伸距>1.22`);
     renderDebug(lines.join("\n"));
   }
@@ -834,7 +1093,8 @@ const HUD_LABELS = {
   pinch: ["捏合 · 悬浮", "星光悬停散开，看着这棵树", 0.9],
   spin: ["旋掌 · 转动", "顺 / 逆时针转动手掌，让树旋转", 0.7],
   point: ["指尖 · 牵引", "食指牵引星光，让光随笔尖流动", 1],
-  ok: ["OK · 心愿", "星光四散，一句只给你的话", 1],
+  ok: ["OK · 祝福", "星光汇聚，拼成「赵子言圣诞快乐」", 1],
+  victory: ["比 V · 换配色", "切换圣诞树配色：冰蓝 / 翡翠 / 极光 / 红金 / 冰白", 1],
 };
 const HUD_FALLBACK = ["等待手势", "", 0.2];
 let dockItems = null;
@@ -885,86 +1145,34 @@ function updateHUD() {
 const VIEWER_SHOW_MS = 3000;   // 大图展示多久后自动关闭
 
 /* ============================================================
-   六·五、OK 手势 —— 粒子四散 + 中央随机文案
+   六·五、OK 手势 —— 所有粒子聚成「赵子言」
    ============================================================ */
-// 小众、简洁、克制的高级短句（中文 + 一句英文落款）
-const WISHES = [
-  ["愿你所念，皆有回响", "may it echo back"],
-  ["山高水长，后会有期", "until we meet again"],
-  ["愿你被这世界温柔以待", "be gentle with you"],
-  ["所爱隔山海，山海皆可平", "love can move mountains"],
-  ["万物皆有裂痕，那是光照进来的地方", "the light gets in"],
-  ["且将新火试新茶，诗酒趁年华", "while we still can"],
-  ["愿你的孤独，都有星光作伴", "stars keep you company"],
-  ["慢慢来，好戏都在烟火里", "good things take time"],
-  ["你奔赴山海，我守着星光", "i keep the lights"],
-  ["人间值得，你也值得", "you are worth it too"],
-  ["愿风雪之后，皆是坦途", "smooth roads ahead"],
-  ["把日子过成诗，把心事酿成酒", "live it like a poem"],
-  ["星河滚烫，你是人间理想", "you are the ideal"],
-  ["愿你历尽千帆，归来仍是少年", "stay young at heart"],
-  ["所有相遇，都是久别重逢", "a long awaited reunion"],
-  ["心有猛虎，细嗅蔷薇", "in the quiet, strength"],
-  ["愿你手中有光，眼里有海", "light in hand, sea in eyes"],
-  ["岁月悠长，星光为伴", "spanned by starlight"],
-  ["若你决定灿烂，山无遮海无拦", "go, and be brilliant"],
-  ["此去经年，愿你平安喜乐", "peace be with you"],
-];
-
-function showWishQuote() {
-  if (wishAnimating) return;
-  let i = Math.floor(Math.random() * WISHES.length);
-  if (i === lastWishIndex) i = (i + 1) % WISHES.length;  // 避免连续重复
-  lastWishIndex = i;
-  const [zh, en] = WISHES[i];
-  els.wishQuoteText.textContent = zh;
-  els.wishQuoteEn.textContent = en;
-  wishAnimating = true;
-  gesture.wishActive = true;         // 粒子隐去，让文案成为主角
-
-  const q = els.wishQuote;
-  const text = els.wishQuoteText;
-  const enEl = els.wishQuoteEn;
-  const orn = q.querySelector(".wish-quote__ornament");
-  [q, text, enEl, orn].forEach(el => { el.getAnimations().forEach(a => a.cancel()); });
-
-  q.classList.add("is-visible");
-  const ease = "cubic-bezier(0.16,1,0.3,1)";
-  q.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 700, easing: ease, fill: "forwards" });
-  orn.animate([
-    { opacity: 0, transform: "scaleX(0.4)" },
-    { opacity: 1, transform: "scaleX(1)" },
-  ], { duration: 900, delay: 120, easing: ease, fill: "forwards" });
-  text.animate([
-    { opacity: 0, transform: "translateY(22px)", filter: "blur(12px)", letterSpacing: "0.32em" },
-    { opacity: 1, transform: "translateY(0)", filter: "blur(0)", letterSpacing: "0.16em" },
-  ], { duration: 1100, delay: 180, easing: ease, fill: "forwards" });
-  enEl.animate([
-    { opacity: 0, transform: "translateY(10px)" },
-    { opacity: 1, transform: "translateY(0)" },
-  ], { duration: 800, delay: 560, easing: ease, fill: "forwards" });
-
-  setTimeout(() => {
-    q.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 900, easing: "ease-in", fill: "forwards" });
-    text.animate([
-      { opacity: 1, transform: "translateY(0)", filter: "blur(0)" },
-      { opacity: 0, transform: "translateY(-18px)", filter: "blur(10px)" },
-    ], { duration: 900, easing: "ease-in", fill: "forwards" });
-    setTimeout(() => {
-      q.classList.remove("is-visible");
-      wishAnimating = false;
-      gesture.wishActive = false;    // 文案收起，粒子平滑恢复
-    }, 900);
-  }, 3600);
+/** 触发名字成形：保持 OK 手势则一直显示；放下手势后至少再停留 NAME_HOLD_MS 才散去 */
+function showNameFormation() {
+  gesture.nameActive = true;
+  nameHoldUntil = now() + NAME_HOLD_MS;
+}
+function updateNameFormation() {
+  if (gesture.nameActive && !gesture.ok && now() >= nameHoldUntil) gesture.nameActive = false;
 }
 
 let lastOkPulse = 0;
 function watchOkPulse() {
   if (gesture.okPulse !== lastOkPulse) {
     lastOkPulse = gesture.okPulse;
-    showWishQuote();
+    showNameFormation();
   }
+  updateNameFormation();
 }
+
+// 调试句柄：演示/无摄像头时可在控制台调用 __okDebug() 预览粒子拼名字效果，__okDebug(false) 收起
+window.__okDebug = (show = true) => {
+  if (!show) { gesture.nameActive = false; return; }
+  gesture.okPulse++;
+  watchOkPulse();
+};
+// 调试句柄：演示/无摄像头时触发一次换配色（等同比 V）
+window.__paletteDebug = () => { gesture.victoryPulse++; };
 
 /* ============================================================
    七、大图查看器（每张照片不同的过渡动效）
@@ -1211,6 +1419,8 @@ function enterExperience(withCamera) {
   els.cameraPanel.classList.toggle("is-collapsed", !withCamera);
   setTimeout(() => { els.intro.style.display = "none"; }, 1000);
   showWelcomeOnce();
+  experienceEntered = true;
+  tryPlayBgm();               // 无摄像头漫游时仍在点击手势内，可直接起播
 }
 
 let cameraStarting = false;   // 防连点重入：等待模型/授权期间重复点击只生效一次
@@ -1234,7 +1444,8 @@ async function startCamera() {
     let s;
     try {
       s = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
+        // 请求 720p：手在画面里占的像素更多，小手的 21 个关键点更稳（摄像头不支持时浏览器自动降级）
+        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
         audio: false,
       });
       stream = s;
@@ -1263,7 +1474,8 @@ async function startCamera() {
   }
 }
 
-els.startCamera.addEventListener("click", startCamera);
+// 点击时立即尝试起播背景音乐（在用户手势内，不会被自动播放策略拦截）
+els.startCamera.addEventListener("click", () => { tryPlayBgm(); startCamera(); });
 els.startDemo.addEventListener("click", () => {
   enterExperience(false);
   showToast("漫游模式 · 拖拽旋转，滚轮缩放，也可上传照片", 4200);
@@ -1273,6 +1485,7 @@ els.cameraToggle.addEventListener("click", () => {
   if (stream) {
     els.cameraPanel.classList.toggle("is-visible");
   } else {
+    tryPlayBgm();
     setStatus(handLandmarker ? "点击开启摄像头" : "手势模型加载中…", handLandmarker ? "ready" : "");
     startCamera();
   }
@@ -1311,38 +1524,53 @@ document.addEventListener("fullscreenchange", () => {
 /* ============================================================
    十、检测循环
    ============================================================ */
+function processVideoFrame(t) {
+  if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
+  if (els.webcam.currentTime === lastVideoTime) return;
+  lastVideoTime = els.webcam.currentTime;
+
+  let results;
+  try {
+    results = handLandmarker.detectForVideo(els.webcam, t);
+  } catch (e) {
+    console.error("detectForVideo", e);
+    return;
+  }
+
+  const landmarks = updateGesture(results);
+
+  // —— 机器学习识别：对主导手提取特征 → 预测 → 可选接管 ——
+  const learnLm = currentLandmarks[leadHandIdx] || currentLandmarks[0];
+  recognize(learnLm || null);
+  applyTakeover();
+
+  // 摄像头小窗收起时骨架画布不可见，跳过绘制省下主线程时间
+  if (els.cameraPanel.classList.contains("is-visible")) drawOverlay(landmarks);
+  drawTrail();
+  updateHUD();
+  watchOkPulse();
+  updateTrainer(t);
+}
+
 function startLoop() {
   if (loopRunning) return;
   loopRunning = true;
+  const video = els.webcam;
 
-  function frame(t) {
+  if (typeof video.requestVideoFrameCallback === "function") {
+    // 相机出新帧时立即识别（而不用 rAF 轮询检测新帧），少等最多一帧，手势响应更快
+    const onVideoFrame = (now) => {
+      video.requestVideoFrameCallback(onVideoFrame);
+      processVideoFrame(now);
+    };
+    video.requestVideoFrameCallback(onVideoFrame);
+  } else {
+    const frame = (t) => {
+      requestAnimationFrame(frame);
+      processVideoFrame(t);
+    };
     requestAnimationFrame(frame);
-    if (!stream || !handLandmarker || els.webcam.readyState < 2) return;
-    if (els.webcam.currentTime === lastVideoTime) return;
-    lastVideoTime = els.webcam.currentTime;
-
-    let results;
-    try {
-      results = handLandmarker.detectForVideo(els.webcam, t);
-    } catch (e) {
-      console.error("detectForVideo", e);
-      return;
-    }
-
-    const landmarks = updateGesture(results);
-
-    // —— 机器学习识别：对主导手提取特征 → 预测 → 可选接管 ——
-    const learnLm = currentLandmarks[leadHandIdx] || currentLandmarks[0];
-    recognize(learnLm || null);
-    applyTakeover();
-
-    drawOverlay(landmarks);
-    drawTrail();
-    updateHUD();
-    watchOkPulse();
-    updateTrainer(t);
   }
-  requestAnimationFrame(frame);
 }
 
 // 无摄像头时也保持轨迹画布干净

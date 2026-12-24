@@ -15,16 +15,22 @@ export const gesture = {
   handCount: 0,         // 0 / 1 / 2
   openness: 0,          // 0=握拳 … 1=完全张开（取所有手的平均）
   scale: 1,             // 由双手间距 / 张合度推导的整体缩放
-  spin: 0,              // 手掌顺逆时针旋转角速度（rad/s），驱动树体旋转
+  spin: 0,              // 手掌旋转的瞬时角速度（仅调试/HUD 用）
+  spinTotal: 0,         // 手掌旋转累计角度（rad），直接映射为树的目标旋转量
   spinActive: false,    // 当前是否正在旋掌
   pinch: false,         // 拇指+食指捏合（保持散开）
   point: false,         // 仅食指伸出（指尖牵引星光）
   palmPath: [],         // 主手掌运动路径 [{x,y,t}]（已镜像），用于拖尾
-  // OK 手势：粒子隐去 + 中央随机文案
+  // OK 手势：所有粒子拼成名字
   ok: false,            // 是否识别到 OK 手势
-  okPulse: 0,           // 每次新触发 OK 递增，供文案层做一次性出场动画
-  wishActive: false,    // 文案正在展示（含手势收回后的展示期），粒子据此保持隐去
-  mode: "idle",         // idle | fist | open | pinch | point | spin | ok
+  okPulse: 0,           // 每次新触发 OK 递增，供名字成形做一次性触发展示
+  nameActive: false,    // 名字成形正在展示（含手势收回后的展示期），粒子据此聚成文字
+  wishActive: false,    // 旧文案展示状态（保留字段，粒子隐去用）
+  // 比 V（✌️）→ 切换圣诞树配色主题
+  victory: false,       // 是否识别到比 V 手势
+  victoryPulse: 0,      // 每次新触发比 V 递增，main.js 据此切换下一套配色
+  paletteName: "",      // 当前配色主题名（HUD/调试用）
+  mode: "idle",         // idle | fist | open | pinch | point | spin | ok | victory
 };
 
 /** 照片数据：每张 {id, src, caption, ...运行态由 main.js 填充} */

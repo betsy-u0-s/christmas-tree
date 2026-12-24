@@ -47,3 +47,11 @@ npm-debug.log*
 
 # Local Netlify folder
 .netlify
+
+# ===== 背景音乐（版权音乐不提交到公开仓库，仅本地/部署使用） =====
+music/*.mp3
+music/*.m4a
+music/*.wav
+music/*.ogg
+music/*.flac
+music/*.aac

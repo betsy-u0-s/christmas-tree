@@ -12,6 +12,11 @@
   [headers.values]
     Cache-Control = "public, max-age=86400"
 
+[[headers]]
+  for = "/music/*"
+  [headers.values]
+    Cache-Control = "public, max-age=86400"
+
 # 静态托管下没有 Node 服务，用空列表文件模拟 /api/photos（本地 node server.js 仍返回扫描结果）
 [[headers]]
   for = "/api/photos"

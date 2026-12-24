@@ -350,9 +350,12 @@ function loadNN() {
 /* ============================================================
    五、配置 + 统一预测入口
    ============================================================ */
-export const config = { engine: "knn", takeover: false, captureLabel: "point", continuous: false, showPanel: true, previewMode: false };
+export const config = { engine: "knn", takeover: false, captureLabel: "point", continuous: false, showPanel: true, previewMode: false, sensitivity: 1 };
+const SENS_MIN = 0.6, SENS_MAX = 1.6;
 function loadCfg() {
   try { Object.assign(config, JSON.parse(localStorage.getItem(LS_CFG) || "{}")); } catch (e) {}
+  const s = Number(config.sensitivity);
+  config.sensitivity = Number.isFinite(s) ? Math.min(SENS_MAX, Math.max(SENS_MIN, s)) : 1;
 }
 function saveCfg() { try { localStorage.setItem(LS_CFG, JSON.stringify(config)); } catch (e) {} }
 
@@ -440,7 +443,7 @@ export function applyTakeover() {
   // 握拳 / 张开 → 覆盖 openness，驱动聚合 / 散开
   if (L === "fist") gesture.openness = 0.12;
   else if (L === "open") gesture.openness = 0.92;
-  gesture.mode = gesture.ok ? "ok" : gesture.point ? "point"
+  gesture.mode = gesture.ok ? "ok" : gesture.victory ? "victory" : gesture.point ? "point"
     : gesture.pinch ? "pinch" : L === "fist" ? "fist" : L === "open" ? "open" : gesture.mode;
   // ML 识别到 OK 的上升沿 → 递增 okPulse，复用现有文案触发链
   const mlOkNow = L === "ok";
@@ -506,6 +509,14 @@ export function initTrainer() {
           <option value="nn">神经网络</option>
         </select>
       </div>
+      <div class="trainer__sens">
+        <div class="trainer__sens-head">
+          <span>手势灵敏度</span>
+          <b id="trainer-sens-val">标准 · 100%</b>
+        </div>
+        <input type="range" class="trainer__range" id="trainer-sens" min="60" max="160" step="5" value="100" aria-label="手势灵敏度">
+        <div class="trainer__sens-hint">手小或离镜头远 → 往右调；容易误触 → 往左调</div>
+      </div>
       <div class="trainer__tools">
         <button class="trainer__btn trainer__btn--ghost" id="trainer-export">导出</button>
         <button class="trainer__btn trainer__btn--ghost" id="trainer-import">导入</button>
@@ -540,6 +551,8 @@ export function initTrainer() {
     clear: wrap.querySelector("#trainer-clear"),
     reset: wrap.querySelector("#trainer-reset"),
     preview: wrap.querySelector("#trainer-preview"),
+    sens: wrap.querySelector("#trainer-sens"),
+    sensVal: wrap.querySelector("#trainer-sens-val"),
     file: wrap.querySelector("#trainer-file"),
     status: wrap.querySelector("#trainer-status"),
     barEls: {},
@@ -634,6 +647,20 @@ export function initTrainer() {
     const on = togglePreviewMode();   // setPreviewMode 内部已同步按钮文字/状态
     setStatus(on ? "净屏观赏：所有提示已隐藏，树仍随手而动" : "已退出净屏观赏");
   });
+  // 手势灵敏度滑块：实时写入 config.sensitivity（app.js 每帧读取，无需重载模型）
+  const sensTag = (pct) => pct <= 85 ? "很稳" : pct <= 95 ? "偏稳" : pct <= 105 ? "标准" : pct <= 125 ? "灵敏" : "很灵敏";
+  const syncSens = () => {
+    const pct = Math.round(config.sensitivity * 100);
+    ui.sens.value = String(pct);
+    ui.sensVal.textContent = `${sensTag(pct)} · ${pct}%`;
+  };
+  ui.sens.addEventListener("input", () => {
+    const pct = Number(ui.sens.value) || 100;
+    config.sensitivity = Math.min(SENS_MAX, Math.max(SENS_MIN, pct / 100));
+    saveCfg();
+    syncSens();
+  });
+  syncSens();
 
   // 数字键 1-6 采集；按住 Shift+数字切换连续采集类别
   window.addEventListener("keydown", (e) => {

@@ -26,8 +26,15 @@ const MIME = {
   ".wasm": "application/wasm",
   ".task": "application/octet-stream",
   ".tgz": "application/gzip",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
 };
 const IMAGE_EXT = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]);
+// 这些根目录图片是项目封面/文档素材，不属于「回忆照片」，不自动上树
+const PHOTO_SKIP = new Set(["preview.png"]);
 
 /** 扫描根目录里的图片，作为「自动上树」的照片列表 */
 function scanRootPhotos() {
@@ -37,6 +44,7 @@ function scanRootPhotos() {
   for (const name of names) {
     const ext = path.extname(name).toLowerCase();
     if (!IMAGE_EXT.has(ext)) continue;
+    if (PHOTO_SKIP.has(name.toLowerCase())) continue;
     const abs = path.join(ROOT, name);
     try {
       const st = fs.statSync(abs);
